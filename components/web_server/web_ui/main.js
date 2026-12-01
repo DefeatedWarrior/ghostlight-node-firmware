@@ -802,7 +802,10 @@ const app = {
                 f.elements.short_name.value = n.short_name || '';
                 f.elements.long_name.value = n.long_name || '';
                 f.elements.allow_ip_prog.checked = n.allow_ip_prog !== false;
-                f.elements.led_brightness.value = n.led_brightness ?? 100;
+            }
+            const lb = $('ledBrightness');
+            if (lb && !this.ledTimer) {
+                lb.value = n.led_brightness ?? 100;
                 this.showLedBrightness();
             }
         }
@@ -3400,8 +3403,23 @@ const app = {
 
     /** The brightness slider's readout */
     showLedBrightness() {
-        const v = parseInt($('identityForm').elements.led_brightness.value, 10);
+        const v = parseInt($('ledBrightness').value, 10);
         setText('ledBrightnessVal', v ? v + ' %' : 'Off');
+    },
+
+    /** Save the slider when it's let go (arrow keys: once they stop), so the
+     *  LEDs change straight away. Until then a settings reload leaves it be */
+    saveLedBrightness() {
+        clearTimeout(this.ledTimer);
+        this.ledTimer = setTimeout(async () => {
+            const v = parseInt($('ledBrightness').value, 10);
+            try {
+                await this.post('/api/config', { node_info: { led_brightness: v } });
+                if (this.config && this.config.node_info) this.config.node_info.led_brightness = v;
+                this.toast(v ? `LEDs at ${v} %` : 'LEDs off', 'success');
+            } catch (_) { /* toast shown */ }
+            this.ledTimer = null;
+        }, 300);
     },
 
     async saveIdentity(event) {
@@ -3412,7 +3430,6 @@ const app = {
             long_name: f.elements.long_name.value.trim().slice(0, 63),
             allow_ip_prog: f.elements.allow_ip_prog.checked,
         };
-        if (this.has('leds')) node.led_brightness = parseInt(f.elements.led_brightness.value, 10);
         if (!node.short_name) { this.toast('Enter a short name', 'error'); return false; }
         try {
             await this.post('/api/config', { node_info: node });

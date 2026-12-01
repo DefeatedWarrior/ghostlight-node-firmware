@@ -85,7 +85,7 @@ with a W5500 and two RS485 transceivers, and other boards can be added. See
 - ✅ **Firmware OTA Update** - Over-the-air firmware updates. The node refuses firmware built for another board; firmware from before this check goes on over USB with the browser flasher
 - ✅ **Update Check** - System > Firmware update > Check for updates: the browser asks the flasher site for the newest release and installs it in one click (settings are kept). Nothing is sent anywhere until you click
 - ✅ **Wrong-Firmware Guard** - An ESP32-S3 that gets firmware built for more flash than it has (another board's) stops at start-up with a clear message on the USB log and in the browser flasher, instead of restarting over and over
-- ✅ **LED Brightness** - One setting (Network > Node) dims the status LED and the port LEDs, down to off; identify still flashes at full brightness
+- ✅ **LED Brightness** - One slider (System > LEDs) dims the status LED and the port LEDs, down to off; identify still flashes at full brightness
 - ✅ **Safe Settings** - Each save keeps the previous copy; a damaged settings file falls back to it, and the web UI says so instead of quietly going back to factory settings
 - ✅ **Diagnostics** - Log, crash report, and memory / task-stack headroom (also logged every 30 s, as a warning when low)
 
