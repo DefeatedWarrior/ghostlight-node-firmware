@@ -87,6 +87,7 @@ static void set_everything(config_t *c)
              "A long name that fills all sixty-three bytes of the field.....");
     c->node_info.sacn_priority = 200;
     c->node_info.allow_ip_prog = false;
+    c->node_info.led_brightness = 35;
 }
 
 /* ---- round trip --------------------------------------------------------- */
@@ -185,7 +186,7 @@ static void test_from_json_clamps_numbers(void)
         "\"failsafe_scene\":-1e99,\"universe_offset\":99999,\"loss_behavior\":-7},"
         "\"port2\":{\"loss_behavior\":40},"
         "\"merge\":{\"timeout_seconds\":0,\"loss_behavior\":9.5},"
-        "\"node_info\":{\"sacn_priority\":255}}"), ESP_OK);
+        "\"node_info\":{\"sacn_priority\":255,\"led_brightness\":150}}"), ESP_OK);
     CHECK_EQ(cfg->network.mode, NET_MODE_LAST);
     CHECK_EQ(cfg->network.ap_channel, 1);
     port_config_t *p = &cfg->ports[0];
@@ -207,8 +208,24 @@ static void test_from_json_clamps_numbers(void)
     CHECK_EQ(cfg->ports[1].loss_behavior, LOSS_LAST);
     CHECK_EQ(cfg->merge.loss_behavior, LOSS_LAST);
     CHECK_EQ(cfg->node_info.sacn_priority, 200);
+    CHECK_EQ(cfg->node_info.led_brightness, 100);
     config_t c = *cfg;
     CHECK(!config_sanitize(&c));
+}
+
+static void test_led_brightness(void)
+{
+    CHECK_EQ(cfg->node_info.led_brightness, 100);              /* default: as before */
+    CHECK_EQ(config_from_json("{\"node_info\":{\"led_brightness\":0}}"), ESP_OK);
+    CHECK_EQ(cfg->node_info.led_brightness, 0);                /* 0 = off is allowed */
+    CHECK_EQ(config_from_json("{\"node_info\":{\"led_brightness\":-20}}"), ESP_OK);
+    CHECK_EQ(cfg->node_info.led_brightness, 0);
+    CHECK_EQ(config_from_json("{\"node_info\":{\"short_name\":\"X\"}}"), ESP_OK);
+    CHECK_EQ(cfg->node_info.led_brightness, 0);                /* left alone when absent */
+    config_t c = *cfg;
+    c.node_info.led_brightness = 250;                          /* damaged file */
+    CHECK(config_sanitize(&c));
+    CHECK_EQ(c.node_info.led_brightness, 100);
 }
 
 static void test_bool_fields_accept_numbers(void)
@@ -1090,6 +1107,7 @@ int main(void)
     RUN(test_wrong_types_ignored);
     RUN(test_from_json_clamps_numbers);
     RUN(test_port_loss_and_delta);
+    RUN(test_led_brightness);
     RUN(test_bool_fields_accept_numbers);
     RUN(test_long_strings_truncated);
     RUN(test_web_api_cannot_set_credentials);

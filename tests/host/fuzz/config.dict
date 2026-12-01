@@ -42,6 +42,7 @@
 "\"long_name\""
 "\"sacn_priority\""
 "\"allow_ip_prog\""
+"\"led_brightness\""
 "\"security\""
 "\"admin_hash\""
 "\"admin_salt\""

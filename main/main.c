@@ -198,6 +198,7 @@ void app_main(void)
     }
 #endif
 
+    app_apply_led_brightness();   /* before the first colour: the LED may be set to off */
     ESP_ERROR_CHECK(led_manager_init());
     led_manager_set_state(LED_STATE_BOOT);
 

@@ -34,7 +34,7 @@ from urllib.parse import urlparse, parse_qs
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'components', 'web_server', 'web_ui')
 HIST_EDGES_MS = [20, 24, 28, 35, 50, 100, 250, 1000]
 ROLES = ['off', 'send', 'receive', 'rdm']
-FEATURES = ['ethernet', 'sacn', 'rdm', 'scenes', 'dmx_tools', 'web_log', 'mdns', 'tester']
+FEATURES = ['ethernet', 'sacn', 'rdm', 'scenes', 'dmx_tools', 'web_log', 'mdns', 'tester', 'leds']
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('--port', type=int, default=8090)
@@ -86,7 +86,7 @@ def default_config():
             ],
         },
         'merge': {'timeout_seconds': 3, 'loss_behavior': 0},
-        'node_info': {'short_name': 'Stage Left', 'long_name': 'Stage left DMX node', 'sacn_priority': 100, 'allow_ip_prog': True},
+        'node_info': {'short_name': 'Stage Left', 'long_name': 'Stage left DMX node', 'sacn_priority': 100, 'allow_ip_prog': True, 'led_brightness': 100},
         'tester': {'enabled': args.tester, 'ports': [
             {'role': 'send' if n % 2 == 1 else 'receive', 'rate_hz': 44, 'break_us': 176, 'mab_us': 12, 'slots': 512}
             for n in range(1, NP + 1)]},
