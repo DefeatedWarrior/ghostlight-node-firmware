@@ -155,6 +155,8 @@ static void tester_defaults(tester_port_config_t *t, int index)
     t->break_us = CONFIG_DMX_BREAK_DEFAULT;
     t->mab_us = CONFIG_DMX_MAB_DEFAULT;
     t->slots = CONFIG_DMX_SLOTS_MAX;
+    t->watch = true;
+    t->rdm = false;
 }
 
 // Default configuration
@@ -424,6 +426,9 @@ static bool sanitize_tester_port(tester_port_config_t *t)
 #if CONFIG_DMX_PORTS < 2
     if (t->role == TESTER_ROLE_THRU) { t->role = TESTER_ROLE_OFF; changed = true; }   /* nothing to pass on */
 #endif
+#if !CONFIG_NODE_RDM
+    if (t->rdm) { t->rdm = false; changed = true; }
+#endif
     return changed;
 }
 
@@ -453,10 +458,10 @@ void config_tester_port_settings(const config_t *c, int port, port_config_t *out
     case TESTER_ROLE_RECEIVE: out->mode = DMX_MODE_INPUT;      break;
     case TESTER_ROLE_RDM:     out->mode = DMX_MODE_RDM_MASTER; break;
     case TESTER_ROLE_SNIFF:   out->mode = DMX_MODE_INPUT;      break;   /* never drives the line */
-    case TESTER_ROLE_THRU:    out->mode = DMX_MODE_OUTPUT;     break;
+    case TESTER_ROLE_THRU:    out->mode = t->rdm ? DMX_MODE_RDM_MASTER : DMX_MODE_OUTPUT; break;
     default:                  out->mode = DMX_MODE_DISABLED;   break;
     }
-    out->rdm_enabled = t->role == TESTER_ROLE_RDM;
+    out->rdm_enabled = t->role == TESTER_ROLE_RDM || (t->role == TESTER_ROLE_THRU && t->rdm);
     out->out_rate_hz = t->rate_hz;
     out->break_us = t->break_us;
     out->mab_us = t->mab_us;
@@ -469,6 +474,13 @@ void config_tester_port_settings(const config_t *c, int port, port_config_t *out
     out->local_only = false;
     out->send_to = SEND_TO_ALL;
     out->send_count = 0;
+}
+
+bool config_tester_port_sends(const config_t *c, int port)
+{
+    if (port < 1 || port > CONFIG_DMX_PORTS) return false;
+    uint8_t role = c->tester.ports[port - 1].role;
+    return role == TESTER_ROLE_SEND || role == TESTER_ROLE_RDM || role == TESTER_ROLE_THRU;
 }
 
 int config_tester_thru_source(const config_t *c, int port)
@@ -1043,6 +1055,8 @@ static esp_err_t to_json(char **json_str)
             cJSON_AddNumberToObject(o, "break_us", t->break_us);
             cJSON_AddNumberToObject(o, "mab_us", t->mab_us);
             cJSON_AddNumberToObject(o, "slots", t->slots);
+            cJSON_AddBoolToObject(o, "watch", t->watch);
+            cJSON_AddBoolToObject(o, "rdm", t->rdm);
             cJSON_AddItemToArray(tports, o);
         }
     }
@@ -1325,6 +1339,8 @@ static esp_err_t parse_json(const char *json_str, bool from_file)
                 if (json_get_int(o, "break_us", CONFIG_DMX_BREAK_MIN, CONFIG_DMX_BREAK_MAX, &v)) t->break_us = v;
                 if (json_get_int(o, "mab_us", CONFIG_DMX_MAB_MIN, CONFIG_DMX_MAB_MAX, &v)) t->mab_us = v;
                 if (json_get_int(o, "slots", CONFIG_DMX_SLOTS_MIN, CONFIG_DMX_SLOTS_MAX, &v)) t->slots = v;
+                json_get_bool(o, "watch", &t->watch);
+                json_get_bool(o, "rdm", &t->rdm);
             }
         }
     }
@@ -1511,6 +1527,8 @@ static cJSON *public_json(const config_t *c)
             cJSON_AddNumberToObject(o, "break_us", t->break_us);
             cJSON_AddNumberToObject(o, "mab_us", t->mab_us);
             cJSON_AddNumberToObject(o, "slots", t->slots);
+            cJSON_AddBoolToObject(o, "watch", t->watch);
+            cJSON_AddBoolToObject(o, "rdm", t->rdm);
             cJSON_AddItemToArray(tports, o);
         }
     }

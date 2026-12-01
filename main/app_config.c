@@ -194,8 +194,20 @@ void app_apply_config(void)
         }
 
         if (hw_locked) {
-            continue;
+            continue;   /* the self-test runs the ports its own way */
         }
+        /* Tester ports that send listen for another controller before they
+         * drive the line (and, with watch, now and then while sending).
+         * Before a restart of the port below, so it starts by listening. */
+        bool check = false, watch = false;
+#if CONFIG_NODE_TESTER
+        if (g_app.tester && config_tester_port_sends(c, p)) {
+            check = true;
+            watch = c->tester.ports[p - 1].watch;
+        }
+#endif
+        dmx_handler_set_line_check(p, check, watch);
+
         if (!hw_changed && (thru_changed || pc->out_rate_hz != old->out_rate_hz ||
                             pc->break_us != old->break_us || pc->mab_us != old->mab_us ||
                             pc->out_slots != old->out_slots)) {

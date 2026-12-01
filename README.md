@@ -98,7 +98,8 @@ with a W5500 and two RS485 transceivers, and other boards can be added. See
 - ✅ **Cable test** - port 1 out to port 2 in, checks every value arrives
 - ✅ **RDM** - discover fixtures, set their DMX address, make them identify
 - ✅ **Sniffer** - listens without ever driving the line (no bias, no replies): everything Receive shows, plus a packet log with timing. RDM requests and replies are decoded and paired, with each reply's turnaround checked against E1.20; discovery searches, replies and collisions; other start codes; frames cut short or damaged. Filter, pause, CSV export
-- ✅ **Pass-through** - put the node inline: one port receives (or sniffs) and another sends each level frame on as soon as it is in, about one frame late, with the same slot count. RDM and other start codes don't go through
+- ✅ **Pass-through** - put the node inline: one port receives (or sniffs) and another sends each level frame on as soon as it is in, about one frame late, with the same slot count. RDM and other start codes don't go through, but the pass-through port can run RDM to its own fixtures (discover, set addresses, identify) between the frames
+- ✅ **Line check** - Send, RDM and Pass-through listen for about a second before they drive the line. If another controller is already sending, the port stays off the line and says so, with "Check again" and "Sniff it instead". While sending it lets go of the line for 60 ms every 2 s to notice a controller that turns up later (a setting, on by default). A pass-through with nothing coming in lets go of the line
 - While it is a tester the node ignores Art-Net and sACN; the network is only up for the web page
 - ✅ **Responsive Design** - Works on desktop and mobile devices
 

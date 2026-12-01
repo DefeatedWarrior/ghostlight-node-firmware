@@ -8,6 +8,9 @@
  * runs as DMX output or RDM controller, from the moment it is running until
  * just before it stops. So a port that failed to start, the cable loopback
  * test (which runs the ports its own way) and safe mode all get it right.
+ * An output whose line check found another controller on the line
+ * (dmx_handler_register_line_callback) only listens, so it counts as an
+ * input: that controller biases the line.
  *
  * The pins are driven low first thing at start-up and again before a
  * software restart. Through a reset, a crash or the bootloader the pin is an
@@ -39,6 +42,7 @@ static struct {
     uint8_t setting;      /* port_bias_t, from the settings */
     bool running;         /* the DMX handler runs the port ... */
     dmx_mode_t mode;      /* ... in this mode */
+    bool busy;            /* an output that found its line busy: it only listens */
     int8_t level;         /* what the pin drives: 0 / 1 */
 } s_port[BOARD_DMX_PORTS];
 static bool s_safe;       /* safe mode: never biased */
@@ -57,7 +61,8 @@ static void bias_all_off(void)
 static int update_locked(int i)
 {
     if (k_bias_pin[i] < 0) return -1;
-    dmx_mode_t mode = s_port[i].running ? s_port[i].mode : DMX_MODE_DISABLED;
+    dmx_mode_t mode = !s_port[i].running ? DMX_MODE_DISABLED
+                    : s_port[i].busy ? DMX_MODE_INPUT : s_port[i].mode;
     int8_t level = !s_safe && config_bias_wanted(s_port[i].setting, mode) ? 1 : 0;
     if (level == s_port[i].level) return -1;
     gpio_set_level(k_bias_pin[i], level);
@@ -78,6 +83,18 @@ static void on_port_state(uint8_t port, bool running, dmx_mode_t mode, void *use
     taskENTER_CRITICAL(&s_lock);
     s_port[port - 1].running = running;
     s_port[port - 1].mode = mode;
+    int level = update_locked(port - 1);
+    taskEXIT_CRITICAL(&s_lock);
+    log_change(port, level);
+}
+
+/* DMX handler: an output found its line busy, or no longer (output task) */
+static void on_line(uint8_t port, bool busy, void *user_data)
+{
+    (void)user_data;
+    if (port < 1 || port > BOARD_DMX_PORTS) return;
+    taskENTER_CRITICAL(&s_lock);
+    s_port[port - 1].busy = busy;
     int level = update_locked(port - 1);
     taskEXIT_CRITICAL(&s_lock);
     log_change(port, level);
@@ -113,6 +130,7 @@ void app_bias_init(void)
 void app_bias_follow_ports(void)
 {
     dmx_handler_register_state_callback(on_port_state, NULL);
+    dmx_handler_register_line_callback(on_line, NULL);
 }
 
 void app_bias_setting(int port, uint8_t setting, bool safe_mode)

@@ -436,7 +436,10 @@ it stops (`dmx_handler_register_state_callback()`), and `config_bias_wanted()`
 says on for DMX output and RDM controller, off for DMX input, RDM responder
 and a port that isn't running. So the cable loopback test, which runs the
 ports its own way, a tester job and a port that failed to start all get the
-right bias. This is what firmware up to 1.2.3 did on its own, in the DMX
+right bias. A tester output whose line check found another controller on
+the line only listens, so it counts as an input
+(`dmx_handler_register_line_callback()`): that controller biases the line.
+This is what firmware up to 1.2.3 did on its own, in the DMX
 handler, which no longer touches the pins. `app_bias.c` drives the pins low
 first thing in `app_main()` and from a shutdown handler before every software
 restart. A reset, crash or the bootloader leave the pin an input, held low by
@@ -757,7 +760,7 @@ before.
 
 **Pass-through.** `config_tester_thru_source()` picks the port to re-send:
 the first other port whose job is `receive` or `sniff` (none: the port
-sends nothing and the log says so). `app_on_dmx_input()` hands each level
+sends nothing, lets go of the line, and the log says so). `app_on_dmx_input()` hands each level
 frame of that port to `feed_thru()`. It copies the frame into the
 `dmx_tester` pass-through buffer (`dmx_tester_thru_put()`) and has the
 output send its next frame now (`dmx_handler_trigger_output()`). The
@@ -769,6 +772,82 @@ own, set in the Output timing card. A frame that comes in before the last
 one went out replaces it ("Dropped for a newer one"). Only level frames are
 passed on, so an RDM controller on the input side can't reach fixtures on
 the output side.
+
+**RDM on the pass-through port.** With `rdm` on (`tester.ports[].rdm`,
+`POST /api/tester/port {"port":1,"rdm":true}`, the "RDM controller on this
+port" box), `config_tester_port_settings()` runs the pass-through port as an
+RDM controller (`DMX_MODE_RDM_MASTER`, `rdm_enabled`). Its level frames
+still come from the other port (`feed_thru()` feeds any port that isn't an
+input); discovery, addressing and identify from the web page go out between
+them on the port's bus semaphore, as for the `rdm` job. So the node can sit
+inline between a console without RDM and the fixtures and set those up. The
+other side's RDM still doesn't come through. `rdm` means nothing for the
+other jobs, and builds without RDM keep it off.
+
+### Line check
+
+Tester ports that drive the line (`send`, `rdm` and `thru`:
+`config_tester_port_sends()`) check it first. The transceiver has DE and /RE
+on one pin, so a port can't hear the line while it transmits, and two
+controllers on one line only garble each other's frames: the fixtures
+flicker and RDM gets no answers. `app_apply_config()` turns the check on per
+port (`dmx_handler_set_line_check(port, check, watch)`). Node mode and the
+cable test (`dmx_tools.c` sets its ports up its own way) leave it off.
+
+The output task (`dmx_handler.c`) keeps the state (`dmx_line_state_t`):
+
+- **listening**: when the port starts and after "check again". The port lets
+  go of the line (`dmx_release_line()`: waits for the frame on the wire to
+  end, then turns the transceiver to receive) and listens for
+  `DMX_LINE_LISTEN_MS` (1.2 s). A level frame heard makes it busy; otherwise
+  it sends.
+- **sending**: as usual. With `watch` (`tester.ports[].watch`, on by
+  default), every `DMX_LINE_WATCH_EVERY_MS` (2 s) it takes the bus semaphore,
+  lets go of the line for `DMX_LINE_WATCH_MS` (60 ms) and counts the frames
+  heard. If bytes arrived but no whole frame (a slower console, or noise), it
+  gives it `DMX_LINE_CONFIRM_MS` (100 ms) more. After a look the next frame
+  goes out at once, then the usual rate: no burst to catch up. A port with
+  nothing to send for `DMX_LINE_IDLE_MS` (100 ms), such as a pass-through
+  whose input stopped or that has none, lets go of the line until its next
+  frame, and then hears another controller with no looks.
+- **busy**: another controller's level frames were heard. The port stays off
+  the line and keeps counting them until "check again"
+  (`dmx_handler_line_recheck()`, `POST /api/tester/line {"port":1}`), the
+  check is turned off, or the port restarts. It never starts again on its
+  own: a console that pauses would get a burst from the tester each time.
+
+Only level frames count (start code 0: `rx_frame_seq`, whole frames and
+short ones ended by a break), so an RDM reply or a stray byte doesn't make
+the line busy. `dmx_line_heard()` returns that count and when anything was
+last received while the port wasn't sending (`line_rx_timestamp`, set in
+the UART interrupt in every mode; the RDM response time is only kept on
+controller ports).
+
+RDM waits for the line too. `rdm_bus_ok()` needs it free, and
+`dmx_handler_rdm_discover_mode()`, `_transaction()`, `_get()`, `_set()` and
+`_set_address()` wait up to 2 s while the port is still listening, then
+return `ESP_ERR_INVALID_STATE` unless the line is free
+(`dmx_handler_line_free()`). The web server answers 409 "Another controller
+is sending on this port's line", and `POST /api/rdm/discover` lists such
+ports under `busy`. Going busy ends a discovery in progress; the list is
+kept. A look holds the bus semaphore, so an RDM request can wait up to
+160 ms for it.
+
+`GET /api/tester` has `watch` and `rdm` for every port, and for a port that
+sends `"line":{"state":"listening","for_ms":800,"heard_frames":0}`
+(`unchecked`, `listening`, `sending` or `busy`; `heard_ago_ms` once
+something was heard). The page shows a banner while a port listens or is
+busy, with "Check again" and "Sniff it instead", and keeps Discover off
+until the line is free.
+
+Limits. A controller slower than about 1 Hz can be missed at the start, and
+one slower than about 20 Hz can slip through a 60 ms look (the 100 ms more
+only helps when some of its bytes arrived). Each look costs about three
+frames every 2 s; fixtures hold their last levels through it. When two
+testers share a line, the first to look gives way. With `watch` off, a
+controller that turns up later goes unnoticed and the two fight, as without the
+check. The host tests (`test_line_*` in `test_dmx_handler.c`) run the state
+machine against a fake line.
 
 ## Adding a board
 

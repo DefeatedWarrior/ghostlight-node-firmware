@@ -186,6 +186,16 @@ static esp_err_t js_main_handler(httpd_req_t *req);
 // Helper functions
 static void send_json_response(httpd_req_t *req, cJSON *json, int status);
 static void send_error_response(httpd_req_t *req, int status, const char *message);
+
+/* RDM refused because the tester's line check found another controller on
+ * the port's line (dmx_handler_set_line_check): say so. True if it did. */
+static bool rdm_line_busy(httpd_req_t *req, int port, esp_err_t err)
+{
+    if (err != ESP_ERR_INVALID_STATE || dmx_handler_line_free((uint8_t)port)) return false;
+    send_error_response(req, 409, "Another controller is sending on this port's line: "
+                                  "RDM would only collide with it");
+    return true;
+}
 static int get_port_from_uri(const char *uri);
 static bool require_auth(httpd_req_t *req);
 static bool require_auth_page(httpd_req_t *req);
@@ -1578,10 +1588,12 @@ static esp_err_t api_system_ota_handler(httpd_req_t *req)
 /**
  * @brief POST /api/rdm/discover - Start a full RDM discovery on every RDM port
  *
- * Returns {"started":[ports]} at once. Every request shares one web server
- * task, and a discovery of many fixtures takes far longer than a request
- * should hold it, so the page follows rdm_discovering in /api/ports/status
- * and then reads /api/rdm/devices.
+ * Returns {"started":[ports],"busy":[ports]} at once. Every request shares
+ * one web server task, and a discovery of many fixtures takes far longer
+ * than a request should hold it, so the page follows rdm_discovering in
+ * /api/ports/status and then reads /api/rdm/devices. busy: a tester port
+ * whose line check found another controller on the line (RDM would only
+ * collide with it); a port still checking is waited for, up to 2 s.
  */
 static esp_err_t api_rdm_discover_handler(httpd_req_t *req)
 {
@@ -1590,6 +1602,7 @@ static esp_err_t api_rdm_discover_handler(httpd_req_t *req)
 
     cJSON *json = cJSON_CreateObject();
     cJSON *started = cJSON_AddArrayToObject(json, "started");
+    cJSON *busy = cJSON_AddArrayToObject(json, "busy");
     for (int p = 1; p <= CONFIG_DMX_PORTS; p++) {
         if (!dmx_handler_rdm_available(p)) continue;
         /* A background pass may be running: stop it (the list is kept; it
@@ -1600,6 +1613,8 @@ static esp_err_t api_rdm_discover_handler(httpd_req_t *req)
         }
         if (dmx_handler_rdm_discover(p) == ESP_OK) {
             cJSON_AddItemToArray(started, cJSON_CreateNumber(p));
+        } else if (!dmx_handler_line_free(p)) {
+            cJSON_AddItemToArray(busy, cJSON_CreateNumber(p));
         }
     }
     web_send_json(req, json, 202);
@@ -1720,7 +1735,7 @@ static esp_err_t api_rdm_address_handler(httpd_req_t *req)
         cJSON_AddStringToObject(resp, "status", "ok");
         send_json_response(req, resp, 200);
         cJSON_Delete(resp);
-    } else {
+    } else if (!rdm_line_busy(req, port, err)) {
         send_error_response(req, err == ESP_ERR_TIMEOUT ? 503 : 500,
                             err == ESP_ERR_TIMEOUT ? "Device did not respond" : "RDM SET DMX_START_ADDRESS failed");
     }
@@ -2168,6 +2183,7 @@ static esp_err_t api_rdm_identify_handler(httpd_req_t *req)
     uint8_t enable_byte = enable ? 1 : 0;
     // RDM_PID_IDENTIFY_DEVICE = 0x1000
     esp_err_t err = dmx_handler_rdm_set(port, uid, 0x1000, &enable_byte, 1);
+    if (rdm_line_busy(req, port, err)) return ESP_OK;
 
     cJSON *resp = cJSON_CreateObject();
     if (err == ESP_OK) {

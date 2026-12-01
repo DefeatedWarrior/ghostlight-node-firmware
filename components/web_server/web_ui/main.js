@@ -140,11 +140,11 @@ function sameSubnet(a, b, mask) {
 
 const ROLES = {
     off: { label: 'Off', chip: '', help: 'The port is switched off. Pick a job for it.' },
-    send: { label: 'Send', chip: 'out', help: 'Outputs DMX. Set levels with the faders, run test patterns and change the output timing.' },
+    send: { label: 'Send', chip: 'out', help: 'Outputs DMX. Set levels with the faders, run test patterns and change the output timing. It listens first, and stays off a line another controller already drives.' },
     receive: { label: 'Receive', chip: 'in', help: 'Listens to a DMX line: live levels, refresh rate, slots, break / MAB, line errors, frame jitter, flicker and signal loss.' },
-    rdm: { label: 'RDM', chip: 'info', help: 'RDM controller: finds fixtures, sets their DMX address and makes them identify. It also outputs the levels set here.' },
+    rdm: { label: 'RDM', chip: 'info', help: 'RDM controller: finds fixtures, sets their DMX address and makes them identify. It also outputs the levels set here. Like Send, it stays off a line another controller already drives.' },
     sniff: { label: 'Sniffer', chip: 'in', help: 'Listens to a line without ever driving it (no bias, no replies): everything Receive shows, plus a log of every packet with its timing: RDM requests and replies, discovery, other start codes, frames cut short or damaged.' },
-    thru: { label: 'Pass-through', chip: 'out', help: 'Re-sends, frame by frame, the DMX the other port receives (as Receive or Sniffer), one frame later. Only level frames go through: RDM and other start codes stay on the other side.' },
+    thru: { label: 'Pass-through', chip: 'out', help: 'Re-sends, frame by frame, the DMX the other port receives (as Receive or Sniffer), one frame later. Only level frames go through: RDM and other start codes stay on the other side. This port can run RDM to its own fixtures as well.' },
 };
 const TIMING_PRESETS = [
     { name: 'Standard', rate_hz: 44, break_us: 176, mab_us: 12, slots: 512, help: '44 Hz, 176 / 12 µs, 512 slots' },
@@ -417,6 +417,8 @@ const app = {
         tab: 1,              // port number, or 'cable'
         bank: {},            // port -> first channel of the fader bank
         roles: {},           // port -> role shown in the UI
+        rdmOn: {},           // port -> a pass-through that also runs RDM (shows the RDM card)
+        line: {},            // port -> 'listening' / 'busy' while the line check holds it back
         signal: {},          // port -> last signal state (for the loss alarm)
         local: {},           // port -> Map(channel -> {v, t}) set here, not echoed yet
         pending: {},         // port -> Map(channel -> value) waiting for a POST (no WebSocket)
@@ -1058,7 +1060,13 @@ const app = {
             const badge = $('tsBadge' + port);
             if (badge) {
                 let text, cls = '';
-                if (role === 'receive' || role === 'sniff') {
+                const line = this.ts.line[port];
+                if (line === 'busy') {
+                    text = 'Not sending · line busy';
+                    cls = 'warn';
+                } else if (line === 'listening') {
+                    text = 'Checking the line…';
+                } else if (role === 'receive' || role === 'sniff') {
                     text = live ? (on ? `Receiving · ${n} on` : 'Receiving · all at zero') : 'No signal · last levels';
                     cls = live ? 'in' : 'bad';
                 } else if (role === 'thru') {
@@ -2097,12 +2105,19 @@ const app = {
         const main = $('rdmScanBtn');
         btns.forEach(b => { b.disabled = true; });
         if (main) main.disabled = true;
+        this.rdmScanning = true;
         this.rdmStatus('Discovering… this takes a few seconds.', 'info', port);
         try {
             /* The node starts it and answers at once: a long list takes
                longer than one request should keep the web server busy */
             const res = await this.post('/api/rdm/discover');
             const ports = (res && Array.isArray(res.started)) ? res.started.map(Number) : [];
+            const busy = (res && Array.isArray(res.busy)) ? res.busy.map(Number) : [];
+            if (port && busy.includes(port)) {
+                this.rdmStatus('Not started: another controller is sending on this line, and RDM would only collide with it.', 'warn', port);
+                $('tsRdmStatus' + port).dataset.line = '1';   /* cleared once the line is free */
+                return;
+            }
             const until = Date.now() + 180000;
             while (ports.length && Date.now() < until) {
                 await sleep(1000);
@@ -2122,7 +2137,8 @@ const app = {
         } catch (e) {
             if (!e.silent) this.rdmStatus('Discovery failed: ' + e.message, 'bad', port);
         } finally {
-            btns.forEach(b => { b.disabled = false; });
+            this.rdmScanning = false;
+            btns.forEach(b => { b.disabled = b.dataset.lineBusy === '1'; });
             if (main) main.disabled = false;
         }
     },
@@ -2130,6 +2146,7 @@ const app = {
     rdmStatus(text, cls, port) {
         const el = port ? $('tsRdmStatus' + port) : $('rdmStatus');
         if (!el) return;
+        delete el.dataset.line;
         el.className = 'note' + (cls ? ' ' + cls : '');
         el.textContent = text;
     },
@@ -2369,6 +2386,13 @@ const app = {
                 </div>
                 <div class="role-help" id="tsRoleHelp${n}"></div>
             </div>
+            <div class="note section line-note" id="tsLine${n}" role="status" hidden>
+                <strong id="tsLineHead${n}"></strong><span id="tsLineText${n}"></span>
+                <div class="btn-row" id="tsLineAct${n}" hidden>
+                    <button type="button" class="btn sm primary" onclick="app.tsLineCheck(${n})">Check again</button>
+                    <button type="button" class="btn sm" onclick="app.tsSetRole(${n}, 'sniff')">Sniff it instead</button>
+                </div>
+            </div>
             <div class="card section" data-roles="sniff">
                 <div class="card-head"><h2>Packet log</h2>
                     <div class="actions">
@@ -2416,8 +2440,8 @@ const app = {
                         <div class="faders" id="tsFaders${n}"></div>
                         <small class="help">Click a channel number to switch it between 0 and full.</small>
                     </div>
-                    <div class="card" data-roles="rdm">
-                        <div class="card-head"><h2>RDM devices</h2><div class="actions"><button type="button" class="btn sm primary" data-rdm-scan onclick="app.rdmDiscover(${n})">Discover</button></div></div>
+                    <div class="card" data-roles="rdm thru+rdm">
+                        <div class="card-head"><h2>RDM devices</h2><div class="actions"><button type="button" class="btn sm primary" id="tsRdmScan${n}" data-rdm-scan onclick="app.rdmDiscover(${n})">Discover</button></div></div>
                         <div class="note" id="tsRdmStatus${n}">Discovery finds every RDM fixture on this line.</div>
                         <div class="table-wrap section"><table>
                             <thead><tr><th>Device</th><th>UID</th><th>Manufacturer</th><th>DMX address</th><th>Identify</th></tr></thead>
@@ -2473,6 +2497,9 @@ const app = {
                         <div class="card-head"><h2>Pass-through</h2></div>
                         <p class="help" id="thNote${n}" style="margin:0 0 10px">--</p>
                         <dl class="kv" id="thKv${n}"></dl>
+                        ${this.has('rdm') ? `<label class="check section"><input type="checkbox" id="thRdm${n}" onchange="app.thRdm(${n}, this.checked)">
+                            <span><strong>RDM controller on this port</strong><small>Finds the fixtures on this port, sets their DMX address and makes them identify, between the frames it passes through.
+                                Only from this page: RDM from the other side still doesn't come through.</small></span></label>` : ''}
                         <div class="card-foot"><button type="button" class="btn sm" onclick="app.tsReset(${n})">Reset counters</button>
                             <small>Each frame goes out once, as soon as it is in: about one frame late. The slot count follows the incoming frames.</small></div>
                     </div>
@@ -2489,6 +2516,9 @@ const app = {
                             <div class="btn-row"><button type="submit" class="btn primary">Apply</button></div>
                         </form>
                         <p class="help section" id="tsTimingNow${n}" style="margin-bottom:0">--</p>
+                        <label class="check section" style="margin-bottom:0"><input type="checkbox" id="tsLineWatch${n}" onchange="app.tsWatch(${n}, this.checked)">
+                            <span><strong>Keep checking for another controller</strong><small>Every 2 s the port lets go of the line for 60 ms and listens. If another controller has turned up, it stops sending so the two don't fight.
+                                Off, it only checks before it starts.</small></span></label>
                     </div>
                     <div class="card" data-roles="receive sniff">
                         <div class="card-head"><h2>Frame timing</h2></div>
@@ -2557,8 +2587,10 @@ const app = {
         for (const p of d.ports) {
             const n = p.port;
             if (!$('tsp' + n)) continue;
-            if (this.ts.roles[n] !== p.role) this.tsApplyRole(n, p.role);
             const role = p.role;
+            const rdmOn = role === 'thru' && !!p.rdm;
+            if (this.ts.roles[n] !== role || !!this.ts.rdmOn[n] !== rdmOn) this.tsApplyRole(n, role, rdmOn);
+            const line = p.active && p.line ? p.line.state : null;
             // Tab
             const rc = $('tsTabRole' + n);
             rc.className = 'chip ' + (ROLES[role] ? ROLES[role].chip : '');
@@ -2567,15 +2599,19 @@ const app = {
             const a = p.analysis || {};
             if (!p.active && role !== 'off') sub = 'starting…';
             else if (role === 'off') sub = 'switched off';
+            else if (line === 'busy') sub = 'line busy: not sending';
+            else if (line === 'listening') sub = 'checking the line…';
             else if (role === 'receive' || role === 'sniff') sub = p.signal ? `${a.refresh_hz ?? '--'} Hz · ${a.slots ?? '--'} slots` : (role === 'sniff' && a.rdm_packets ? 'RDM, no DMX' : 'no signal');
-            else if (role === 'thru') sub = p.thru_from ? `from port ${p.thru_from}` : 'no port receives';
+            else if (role === 'thru') sub = (p.thru_from ? `from port ${p.thru_from}` : 'no port receives') +
+                (!rdmOn ? '' : p.rdm_discovering ? ' · discovering…' : p.rdm_tod_valid ? ' · ' + plural(p.rdm_devices, 'device') : ' · RDM');
             else if (p.test) sub = `test pattern: ${p.test.mode}`;
             else if (role === 'rdm') sub = p.rdm_discovering ? 'discovering…' : (p.rdm_tod_valid ? plural(p.rdm_devices, 'device') + (p.rdm_list_full ? ' (list full)' : '') : 'sending');
             else sub = p.timing ? `sending ${p.timing.rate_hz} Hz` : 'sending';
             setText('tsTabSub' + n, sub);
             const tab = $('tsTab' + n);
             const listens = role === 'receive' || role === 'sniff';
-            tab.style.borderColor = listens && p.active && !p.signal ? 'var(--bad)' : '';
+            tab.style.borderColor = listens && p.active && !p.signal ? 'var(--bad)' : line === 'busy' ? 'var(--warn)' : '';
+            this.renderLine(n, p);
 
             if (listens) this.renderRx(n, p);
             if (role === 'send' || role === 'rdm' || role === 'thru') this.renderTx(n, p);
@@ -2597,11 +2633,17 @@ const app = {
         }
     },
 
-    tsApplyRole(n, role) {
+    tsApplyRole(n, role, rdm) {
         this.ts.roles[n] = role;
+        /* a pass-through that runs RDM shows the RDM card too */
+        rdm = role === 'thru' && !!(rdm === undefined ? this.ts.rdmOn[n] : rdm);
+        this.ts.rdmOn[n] = rdm;
+        const tags = rdm ? [role, 'thru+rdm'] : [role];
         const panel = $('tsp' + n);
         panel.querySelectorAll('.seg [data-role]').forEach(b => b.classList.toggle('active', b.dataset.role === role));
-        panel.querySelectorAll('[data-roles]').forEach(el => { el.hidden = !el.dataset.roles.split(' ').includes(role); });
+        panel.querySelectorAll('[data-roles]').forEach(el => { el.hidden = !el.dataset.roles.split(' ').some(r => tags.includes(r)); });
+        $('tsLine' + n).hidden = true;   /* until the node says how the line is */
+        this.ts.line[n] = null;
         $('tsBody' + n).hidden = role === 'off';
         setText('tsRoleHelp' + n, ROLES[role] ? ROLES[role].help : '');
         setText('tsGridTitle' + n, role === 'receive' || role === 'sniff' ? 'Levels received' : 'Levels sent');
@@ -2624,6 +2666,78 @@ const app = {
             this.ts.signal[n] = null;
             setTimeout(() => this.loadTester(), 400);
         } catch (_) { /* toast shown */ }
+    },
+
+    /* The line check of a sending port (Send, RDM, Pass-through): it listens
+     * before it sends, and stays off a line another controller drives */
+    renderLine(n, p) {
+        const box = $('tsLine' + n);
+        if (!box) return;
+        const line = p.active && p.line ? p.line : null;
+        const st = line ? line.state : null;
+        const show = st === 'listening' || st === 'busy';
+        box.hidden = !show;
+        const was = this.ts.line[n];
+        this.ts.line[n] = show ? st : null;
+        if (was !== this.ts.line[n] && this.ts.tab === n) this.renderLevels(n);   /* the badge */
+        const scan = $('tsRdmScan' + n);
+        if (scan) {
+            /* RDM waits until the port has the line to itself */
+            scan.dataset.lineBusy = show ? '1' : '';
+            scan.disabled = show || !!this.rdmScanning;
+            scan.title = show ? 'RDM waits until this port has the line to itself' : '';
+        }
+        const rs = $('tsRdmStatus' + n);
+        if (rs && rs.dataset.line && st === 'sending') {
+            delete rs.dataset.line;
+            this.rdmStatus('The line is free now: Discover finds every RDM fixture on it.', '', n);
+        }
+        if (!show) return;
+        box.className = 'note section line-note ' + (st === 'busy' ? 'warn' : 'info');
+        $('tsLineAct' + n).hidden = st !== 'busy';
+        if (st === 'listening') {
+            setText('tsLineHead' + n, 'Checking the line…');
+            setText('tsLineText' + n, `Port ${n} listens for a moment for another controller before it sends.`);
+            return;
+        }
+        const what = p.role === 'thru' ? 'pass anything through' : p.role === 'rdm' ? 'send levels or RDM' : 'send';
+        const heard = line.heard_frames ? ` (${plural(line.heard_frames, 'frame')} heard)` : '';
+        const quiet = line.heard_ago_ms !== undefined && line.heard_ago_ms >= 3000;
+        setText('tsLineHead' + n, quiet ? 'Another controller was sending on this line' : 'Another controller is sending on this line');
+        setText('tsLineText' + n, quiet
+            ? `It went quiet ${ago(Math.round(line.heard_ago_ms / 1000))}${heard}. Port ${n} doesn't start again on its own: check again to send.`
+            : `Port ${n} stays off the line so the two don't fight, and doesn't ${what}${heard}. Stop or unplug the other controller and check again, or watch what it sends with the sniffer.`);
+    },
+
+    async tsLineCheck(n) {
+        try {
+            await this.post('/api/tester/line', { port: n });
+            this.toast(`Port ${n}: checking the line again`);
+            setTimeout(() => this.loadTester(), 300);
+            setTimeout(() => this.loadTester(), 1700);
+        } catch (_) { /* toast shown */ }
+    },
+
+    async tsWatch(n, on) {
+        try {
+            await this.post('/api/tester/port', { port: n, watch: on });
+            this.toast(on ? `Port ${n}: keeps checking the line while it sends` : `Port ${n}: checks the line only before it starts`, 'success');
+        } catch (_) {
+            const w = $('tsLineWatch' + n);
+            if (w) w.checked = !on;
+        }
+    },
+
+    async thRdm(n, on) {
+        try {
+            await this.post('/api/tester/port', { port: n, rdm: on });
+            this.tsApplyRole(n, 'thru', on);
+            this.toast(on ? `Port ${n}: RDM controller on, between the frames passed through` : `Port ${n}: RDM off, levels only`, 'success');
+            setTimeout(() => this.loadTester(), 400);
+        } catch (_) {
+            const c = $('thRdm' + n);
+            if (c) c.checked = !on;
+        }
     },
 
     tile(id, value, sub, cls) {
@@ -2706,6 +2820,8 @@ const app = {
             ? `Running: break ${tm.break_us} µs · MAB ${tm.mab_us} µs · ${tm.slots} slots, as many as the frames coming in. Change break and MAB to see what the fixtures put up with.`
             : `Running: ${tm.rate_hz} Hz · break ${tm.break_us} µs · MAB ${tm.mab_us} µs · ${tm.slots} slots` +
               (p.role === 'rdm' ? '. RDM keeps break within 176–352 µs and MAB within 12–88 µs.' : ''));
+        const w = $('tsLineWatch' + n);
+        if (w && document.activeElement !== w) w.checked = p.watch !== false;
         const f = $('tsTiming' + n);
         if (f && !f.dataset.dirty && !f.contains(document.activeElement)) {
             f.elements.rate_hz.value = p.rate_hz;
@@ -2959,9 +3075,12 @@ const app = {
         const note = $('thNote' + n);
         if (note) {
             note.classList.toggle('warn-text', !src);
-            setText(note, src ? `Sends port ${src}'s DMX on, frame by frame. RDM and other start codes don't go through, so RDM can't reach the fixtures on this port.`
-                : 'No port receives: set another port to Receive or Sniffer.');
+            setText(note, !src ? 'No port receives: set another port to Receive or Sniffer. Until then this port stays off the line.'
+                : p.rdm ? `Sends port ${src}'s DMX on, frame by frame, and runs RDM on this port between the frames. RDM from port ${src}'s side still doesn't come through.`
+                : `Sends port ${src}'s DMX on, frame by frame. RDM and other start codes don't go through, so RDM from port ${src}'s side can't reach the fixtures on this port.`);
         }
+        const rc = $('thRdm' + n);
+        if (rc && document.activeElement !== rc) rc.checked = !!p.rdm;
         const kv = (rows) => rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
         this._setHtml($('thKv' + n), kv([
             ['From', src ? `Port ${src}` : '--'],

@@ -220,7 +220,8 @@ typedef enum {
     TESTER_ROLE_SNIFF,     /* listens only: what receive shows, plus a log of every
                               packet (RDM requests and replies, discovery) with timing */
     TESTER_ROLE_THRU,      /* DMX output re-sending, frame by frame, the level frames
-                              another port receives (config_tester_thru_source()) */
+                              another port receives (config_tester_thru_source()),
+                              and RDM controller too with tester_port_config_t.rdm */
 } tester_role_t;
 #define TESTER_ROLE_LAST TESTER_ROLE_THRU
 
@@ -230,6 +231,12 @@ typedef struct {
     uint16_t break_us;
     uint16_t mab_us;
     uint16_t slots;
+    /* The ports that send (send, RDM, pass-through) listen for another
+     * controller before they drive the line. With watch on they also let go
+     * of it for a moment every few seconds while sending, to notice one that
+     * turns up later (dmx_handler_set_line_check()). */
+    bool watch;
+    bool rdm;              /* pass-through: be the RDM controller of its line too */
 } tester_port_config_t;
 
 #define CONFIG_ARTNET_UNIVERSE_MAX 32767
@@ -418,7 +425,7 @@ const char *config_port_rule_problem(const port_rule_t *r);
 /** JSON name of a rule type ("patch", "limit", "park"), NULL if unknown */
 const char *config_port_rule_name(uint8_t type);
 
-/** "off" / "send" / "receive" / "rdm" */
+/** "off" / "send" / "receive" / "rdm" / "sniff" / "thru" */
 const char *config_tester_role_name(uint8_t role);
 /** Parse a tester role name; -1 if unknown */
 int config_tester_role_from_name(const char *name);
@@ -428,6 +435,11 @@ int config_tester_role_from_name(const char *name);
  * settings with the mode, RDM and output timing taken from the tester.
  */
 void config_tester_port_settings(const config_t *c, int port, port_config_t *out);
+/**
+ * True if tester port @p port drives its line (send, RDM, pass-through), so
+ * it checks the line for another controller first.
+ */
+bool config_tester_port_sends(const config_t *c, int port);
 /**
  * The port a pass-through port (TESTER_ROLE_THRU) re-sends: the first other
  * port that receives (TESTER_ROLE_RECEIVE or TESTER_ROLE_SNIFF). 0 if @p port

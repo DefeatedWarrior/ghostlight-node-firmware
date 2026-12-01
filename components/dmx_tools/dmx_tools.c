@@ -248,6 +248,11 @@ static void selftest_task(void *arg)
         build_pattern(0, s_st.pattern);
         xSemaphoreGive(s_st.mutex);
         s_st.drive_port = out;
+        /* The cable joins the two ports: nothing else is on that line, and
+         * the test needs frames from the start. The settings put the line
+         * check back afterwards (the full re-apply after the test). */
+        dmx_handler_set_line_check(out, false, false);
+        dmx_handler_set_line_check(in, false, false);
         if (dmx_handler_configure_port(out, &oc) != ESP_OK || dmx_handler_start_port(out) != ESP_OK ||
             dmx_handler_configure_port(in, &ic) != ESP_OK || dmx_handler_start_port(in) != ESP_OK) {
             st_message("Could not start the ports");

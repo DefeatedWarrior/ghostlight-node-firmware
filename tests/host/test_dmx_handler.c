@@ -167,6 +167,39 @@ size_t dmx_tap_read(dmx_port_t n, uint32_t from, void *d, size_t size, dmx_tap_i
 }
 size_t rdm_get_identify_device(dmx_port_t n, bool *i) { (void)n; *i = false; return 1; }
 
+/* The line check's view of the line: another controller sending 44 frames a
+ * second while T is in [on_from, on_until), heard only while the port has let
+ * go of the line (dmx_release_line() until the next dmx_write()). noise: bytes
+ * arrive but never a whole frame. */
+static struct {
+    int64_t on_from, on_until, last_t, heard_us;
+    bool released, noise;
+    int releases;
+} line;
+
+static void line_advance(void)
+{
+    int64_t a = line.last_t > line.on_from ? line.last_t : line.on_from;
+    int64_t b = T < line.on_until ? T : line.on_until;
+    if (line.released && b > a) line.heard_us += b - a;
+    line.last_t = T;
+}
+bool dmx_release_line(dmx_port_t n, TickType_t w)
+{
+    (void)n; (void)w;
+    line_advance();
+    if (!line.released) line.releases++;
+    line.released = true;
+    return true;
+}
+void dmx_line_heard(dmx_port_t n, uint32_t *frames, int64_t *last_rx)
+{
+    (void)n;
+    line_advance();
+    if (frames) *frames = (uint32_t)(line.heard_us / 23000);
+    if (last_rx) *last_rx = line.noise && line.released ? T : (line.heard_us ? line.last_t : 0);
+}
+
 /* the raw relay's line */
 static struct { uint8_t sent[DMX_FRAME_SIZE], reply[300]; size_t sent_len, reply_len; TickType_t wait; int sends; } raw;
 
@@ -174,6 +207,8 @@ bool dmx_wait_sent(dmx_port_t n, TickType_t w) { (void)n; (void)w; return true; 
 size_t dmx_write(dmx_port_t n, const void *s, size_t len)
 {
     (void)n;
+    line_advance();
+    line.released = false;              /* the port drives the line again */
     if (len > sizeof(raw.sent)) return 0;
     memcpy(raw.sent, s, len);
     raw.sent_len = len;
@@ -359,6 +394,7 @@ static void reset(void)
     }
     memset(&drv, 0, sizeof(drv));
     memset(&raw, 0, sizeof(raw));
+    memset(&line, 0, sizeof(line));
     memset(fx, 0, sizeof(fx));
     s_nf = s_lookups = s_deadlocks = s_blocked_holding_bus = s_create_fail = 0;
     s_on_delay = NULL;
@@ -775,6 +811,175 @@ static void test_output_delta(void)
     CHECK_EQ(dmx_handler_set_output_delta(9, true), ESP_ERR_INVALID_ARG);
 }
 
+/* ---- the line check (the tester's sending ports) ----------------------- */
+
+static struct { int calls; bool busy; } s_lcb;
+static void on_line(uint8_t port, bool busy, void *ud)
+{
+    (void)port; (void)ud;
+    s_lcb.calls++;
+    s_lcb.busy = busy;
+}
+static void stop_at_end(void)
+{
+    if (T >= src.end) P1->run = false;  /* also while the port only listens */
+}
+static dmx_line_state_t line_state(void)
+{
+    dmx_line_status_t st = {.state = (dmx_line_state_t)-1};
+    dmx_handler_get_line_status(1, &st);
+    return st.state;
+}
+static void start_checked(dmx_mode_t mode, bool watch)
+{
+    memset(&s_lcb, 0, sizeof(s_lcb));
+    line.releases = 0;
+    dmx_handler_register_line_callback(on_line, NULL);
+    dmx_handler_set_line_check(1, true, watch);
+    configure(mode);
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    dmx_handler_set_frame_source(1, test_source, NULL);
+    memset(&src, 0, sizeof(src));
+    src.send = true;
+    s_on_delay = stop_at_end;
+}
+
+static void test_line_free(void)
+{
+    int period = start_output();                    /* no check: node mode */
+    CHECK_EQ(line_state(), DMX_LINE_UNCHECKED);
+    CHECK(run_output(1000) >= 1000 / period);
+    CHECK_EQ(line.releases, 0);                     /* never lets go */
+
+    start_checked(DMX_MODE_OUTPUT, true);
+    CHECK_EQ(line_state(), DMX_LINE_LISTENING);     /* from the start: RDM waits */
+    CHECK(!dmx_handler_line_free(1));
+    int n = run_output(5000);
+    CHECK_EQ(line_state(), DMX_LINE_SENDING);
+    CHECK(dmx_handler_line_free(1));
+    /* 5 s less the 1.2 s listening first, less a 60 ms look at the line
+     * 2 s after it started */
+    CHECK(n >= (3800 - 60) / period - 2 && n <= 3800 / period + 2);
+    CHECK_EQ(line.releases, 1 + 1);                 /* the listen, one look */
+    n = run_output(4000);
+    CHECK(n >= (4000 - 2 * 60) / period - 2 && n <= 4000 / period + 2);
+    CHECK_EQ(line.releases, 1 + 3);
+    CHECK_EQ(s_lcb.calls, 0);
+    dmx_line_status_t st;
+    dmx_handler_get_line_status(1, &st);
+    CHECK(st.check && st.watch);
+    CHECK_EQ(st.heard_frames, 0);
+    CHECK_EQ(st.heard_ago_ms, UINT32_MAX);
+    dmx_handler_register_line_callback(NULL, NULL);
+}
+
+static void test_line_busy_from_the_start(void)
+{
+    line.on_from = 0;
+    line.on_until = INT64_MAX;                      /* a console on the line */
+    start_checked(DMX_MODE_RDM_MASTER, true);
+    CHECK_EQ(run_output(3000), 0);                  /* never drives it */
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);
+    CHECK(s_lcb.busy);
+    CHECK_EQ(s_lcb.calls, 1);
+    CHECK_EQ(src.calls, 0);                         /* not even asked for levels */
+    /* RDM would collide with it */
+    CHECK_EQ(dmx_handler_rdm_discover(1), ESP_ERR_INVALID_STATE);
+    rdm_uid_t uid = {0x4C44, 1};
+    CHECK_EQ(dmx_handler_rdm_set_address(1, uid, 10), ESP_ERR_INVALID_STATE);
+    dmx_line_status_t st;
+    dmx_handler_get_line_status(1, &st);
+    CHECK(st.heard_frames > 100);                   /* it keeps counting the console's */
+    CHECK(st.heard_ago_ms < 200);
+    CHECK(st.for_ms >= 1500);
+
+    /* "check again" while the console still sends: busy again */
+    CHECK_EQ(dmx_handler_line_recheck(1), ESP_OK);
+    CHECK_EQ(run_output(2000), 0);
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);
+
+    /* console unplugged, then "check again": sends */
+    line.on_until = T;
+    CHECK_EQ(run_output(1000), 0);                  /* not on its own */
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);
+    CHECK_EQ(dmx_handler_line_recheck(1), ESP_OK);
+    CHECK(run_output(2000) > 0);
+    CHECK_EQ(line_state(), DMX_LINE_SENDING);
+    CHECK(!s_lcb.busy);
+    CHECK_EQ(s_lcb.calls, 4);                       /* busy, listening, busy, listening */
+    dmx_handler_register_line_callback(NULL, NULL);
+}
+
+static void test_line_console_turns_up(void)
+{
+    start_checked(DMX_MODE_OUTPUT, true);
+    CHECK(run_output(3000) > 0);
+    CHECK_EQ(line_state(), DMX_LINE_SENDING);
+    line.on_from = T + 1000000;                     /* plugged in a second from now */
+    line.on_until = INT64_MAX;
+    run_output(1000);
+    int sent = (int)P1->stats.frames_sent;
+    run_output(3000);
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);          /* noticed at the next look */
+    dmx_line_status_t st;
+    dmx_handler_get_line_status(1, &st);
+    CHECK(st.for_ms >= 3000 - 2200);                /* within 2 s and a look */
+    CHECK((int)P1->stats.frames_sent - sent <= 2200 / 22);
+    CHECK(s_lcb.busy);
+
+    /* watch off: a console that turns up later goes unnoticed */
+    line.on_from = line.on_until = 0;
+    start_checked(DMX_MODE_OUTPUT, false);
+    run_output(3000);
+    int listened = line.releases;                   /* the first listen */
+    line.on_from = T;
+    line.on_until = INT64_MAX;
+    CHECK(run_output(3000) >= 3000 / 23);
+    CHECK_EQ(line_state(), DMX_LINE_SENDING);
+    CHECK_EQ(line.releases, listened);              /* never looked again */
+    /* turning the check off frees a busy port at once */
+    line.on_from = 0;
+    start_checked(DMX_MODE_OUTPUT, true);
+    run_output(2000);
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);
+    dmx_handler_set_line_check(1, false, false);
+    CHECK(run_output(1000) > 0);
+    CHECK_EQ(line_state(), DMX_LINE_UNCHECKED);
+    CHECK(!s_lcb.busy);
+    dmx_handler_register_line_callback(NULL, NULL);
+}
+
+static void test_line_noise(void)
+{
+    /* bytes on the line but never a frame: it listens a little longer and
+     * goes on sending */
+    line.noise = true;
+    start_checked(DMX_MODE_OUTPUT, true);
+    int n = run_output(6000);
+    CHECK_EQ(line_state(), DMX_LINE_SENDING);
+    CHECK(n >= (6000 - 1200 - 2 * 160) / 23 - 2);
+}
+
+static void test_line_idle(void)
+{
+    /* a pass-through whose input stopped: it lets go of the line once, and
+     * notices a console turning up without any looks */
+    start_checked(DMX_MODE_OUTPUT, true);
+    CHECK(run_output(2000) > 0);
+    int before = line.releases;
+    src.send = false;
+    CHECK_EQ(run_output(1000), 0);
+    CHECK_EQ(line.releases, before + 1);
+    line.on_from = T + 300000;
+    line.on_until = INT64_MAX;
+    run_output(1000);
+    CHECK_EQ(line_state(), DMX_LINE_BUSY);
+    dmx_line_status_t st;
+    dmx_handler_get_line_status(1, &st);
+    CHECK(st.for_ms >= 600);                        /* within a frame or so */
+    CHECK_EQ(dmx_handler_line_recheck(2), ESP_ERR_INVALID_STATE);  /* port 2 isn't running */
+}
+
 static void test_stop_waits_for_a_slow_task(void)
 {
     int64_t t0 = T;
@@ -1065,6 +1270,11 @@ int main(void)
     RUN(test_discovery_reads_lost_replies_again);
     RUN(test_discovery_reads_give_up);
     RUN(test_stop_waits_for_a_slow_task);
+    RUN(test_line_free);
+    RUN(test_line_busy_from_the_start);
+    RUN(test_line_console_turns_up);
+    RUN(test_line_noise);
+    RUN(test_line_idle);
     RUN(test_output_stopped);
     RUN(test_output_delta);
     RUN(test_set_address);
