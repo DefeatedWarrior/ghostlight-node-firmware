@@ -679,14 +679,11 @@ td input[type=number] { width: 78px; min-height: 30px; padding: 4px 8px; }
                 </div>
 
                 <div class="card">
-                    <div class="card-head"><h2>Node</h2></div>
+                    <div class="card-head"><h2>Node name</h2></div>
                     <form id="identityForm" onsubmit="return app.saveIdentity(event)">
                         <div class="field"><label>Short name</label><input type="text" name="short_name" maxlength="17" required><small class="help">Shown on consoles (Art-Net short name, sACN source name) and used for the .local address.</small></div>
                         <div class="field"><label>Long name</label><input type="text" name="long_name" maxlength="63"></div>
                         <label class="check"><input type="checkbox" name="allow_ip_prog"><span><strong>Let consoles change the IP address</strong><small>Art-Net ArtIpProg. Turn off to keep the address set here.</small></span></label>
-                        <div class="field" data-feature="leds"><label for="ledBrightness">LED brightness <span id="ledBrightnessVal" style="float:right;font-variant-numeric:tabular-nums;color:var(--text)">100 %</span></label>
-                            <input type="range" id="ledBrightness" name="led_brightness" min="0" max="100" step="5" value="100" oninput="app.showLedBrightness()">
-                            <small class="help">The status LED and the port LEDs. 0 turns them off. Identify and the factory-reset warning still flash at full brightness.</small></div>
                         <div class="btn-row"><button type="submit" class="btn primary">Save</button></div>
                     </form>
                 </div>
@@ -818,7 +815,7 @@ td input[type=number] { width: 78px; min-height: 30px; padding: 4px 8px; }
 
         <!-- ================= System ================= -->
         <section class="page" id="page-system">
-            <div class="page-head"><div><h1>System</h1><p>Firmware, restarts, password, backups and diagnostics.</p></div></div>
+            <div class="page-head"><div><h1>System</h1><p>Firmware, restarts, LEDs, password, backups and diagnostics.</p></div></div>
             <div class="grid">
                 <div class="card">
                     <div class="card-head"><h2>About this node</h2></div>
@@ -844,6 +841,12 @@ td input[type=number] { width: 78px; min-height: 30px; padding: 4px 8px; }
                         <div class="btn-row"><button type="button" class="btn" onclick="app.firmwareRollback()">Roll back firmware</button><small>Back to the version before the last update.</small></div>
                         <div class="btn-row"><button type="button" class="btn danger" onclick="app.factoryReset()">Factory reset</button><small>Erases every setting, the password and the Wi-Fi networks.</small></div>
                     </div>
+                </div>
+                <div class="card" data-feature="leds">
+                    <div class="card-head"><h2>LEDs</h2></div>
+                    <div class="field"><label for="ledBrightness">Brightness <span id="ledBrightnessVal" style="float:right;font-variant-numeric:tabular-nums;color:var(--text)">100 %</span></label>
+                        <input type="range" id="ledBrightness" min="0" max="100" step="5" value="100" oninput="app.showLedBrightness()" onchange="app.saveLedBrightness()">
+                        <small class="help">The status LED and the port LEDs. Changes as soon as you let go. 0 turns them off. Identify and the factory-reset warning still flash at full brightness.</small></div>
                 </div>
                 <div class="card">
                     <div class="card-head"><h2>Admin password</h2></div>

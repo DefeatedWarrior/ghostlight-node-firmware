@@ -419,8 +419,10 @@ prototype's Wi-Fi and lwIP buffers out of PSRAM.
 port LEDs (LEDC PWM, timer 1, channels 0..ports-1, in `app_indicator.c`).
 Both use a square law, so 50 % looks about half as bright. Identify (web,
 Art-Net locate, RDM) and the factory-reset warning always show at full
-brightness (`app_apply_led_brightness()`). The web UI shows the slider when
-`features.leds` is set (the board has a status LED or port LEDs).
+brightness (`app_apply_led_brightness()`). The web UI shows the slider
+(System > LEDs) when `features.leds` is set (the board has a status LED or
+port LEDs). It saves `{"node_info":{"led_brightness":N}}` on its own as soon
+as it's let go (arrow keys: 300 ms after the last press).
 
 ## Memory and task stacks
 
@@ -642,7 +644,7 @@ with a lost address or admin password back. One command per line, JSON after
 
 ```
 #GL {"id":1,"cmd":"info"}
-#GL> {"ok":true,"firmware_version":"1.2.2","board":"Ghostlight Node rev1",...,"id":1}
+#GL> {"ok":true,"firmware_version":"1.2.3","board":"Ghostlight Node rev1",...,"id":1}
 #GL {"id":2,"cmd":"set","config":{"node_info":{"short_name":"Stage Left"}}}
 #GL> {"ok":true,"restart_needed":false,"id":2}
 ```
