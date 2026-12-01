@@ -157,6 +157,7 @@ static void log_stats(void)
 void app_main(void)
 {
     diag_init();   /* first: keeps the log for the web UI, notes the reset reason */
+    app_bias_init();   /* bias switches open before anything touches a port */
     app_boot_guard_begin();   /* after diag_init: needs the reset reason */
     const esp_app_desc_t *app = esp_app_get_description();
     ESP_LOGI(TAG, "ESP-NODE-2RDM firmware %s (%s %s), ESP-IDF %s, board %s",
@@ -209,6 +210,7 @@ void app_main(void)
     ESP_ERROR_CHECK(scene_manager_init());
 #endif
     ESP_ERROR_CHECK(dmx_handler_init());
+    app_bias_follow_ports();   /* auto bias follows each port's start / stop */
 #if CONFIG_NODE_DMX_TOOLS
     dmx_selftest_set_restore_callback(app_selftest_restore, NULL);
 #endif
@@ -285,6 +287,7 @@ void app_main(void)
         .identify_left = app_web_identify_left,
         .safe_mode = app_safe_mode_notice,
         .leave_safe_mode = app_leave_safe_mode,
+        .bias_state = app_bias_state,
     };
     web_server_set_hooks(&hooks);
     ESP_ERROR_CHECK(web_server_init(NULL));

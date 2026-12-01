@@ -86,6 +86,7 @@ with a W5500 and two RS485 transceivers, and other boards can be added. See
 - ✅ **Update Check** - System > Firmware update > Check for updates: the browser asks the flasher site for the newest release and installs it in one click (settings are kept). Nothing is sent anywhere until you click
 - ✅ **Wrong-Firmware Guard** - An ESP32-S3 that gets firmware built for more flash than it has (another board's) stops at start-up with a clear message on the USB log and in the browser flasher, instead of restarting over and over
 - ✅ **LED Brightness** - One slider (System > LEDs) dims the status LED and the port LEDs, down to off; identify still flashes at full brightness
+- ✅ **Line Bias** - On boards with a bias switch per port (Ghostlight rev1): Off, On or Auto (on while the port sends, off while it listens), set per port next to its mode and applied live. Auto by default, which follows what each port is actually doing (the cable test and a port that failed to start too); termination stays a jumper
 - ✅ **Safe Settings** - Each save keeps the previous copy; a damaged settings file falls back to it, and the web UI says so instead of quietly going back to factory settings
 - ✅ **Diagnostics** - Log, crash report, and memory / task-stack headroom (also logged every 30 s, as a warning when low)
 
@@ -96,6 +97,8 @@ with a W5500 and two RS485 transceivers, and other boards can be added. See
 - ✅ **Send** - faders, set ranges, test patterns, adjustable refresh / break / MAB / slots
 - ✅ **Cable test** - port 1 out to port 2 in, checks every value arrives
 - ✅ **RDM** - discover fixtures, set their DMX address, make them identify
+- ✅ **Sniffer** - listens without ever driving the line (no bias, no replies): everything Receive shows, plus a packet log with timing. RDM requests and replies are decoded and paired, with each reply's turnaround checked against E1.20; discovery searches, replies and collisions; other start codes; frames cut short or damaged. Filter, pause, CSV export
+- ✅ **Pass-through** - put the node inline: one port receives (or sniffs) and another sends each level frame on as soon as it is in, about one frame late, with the same slot count. RDM and other start codes don't go through
 - While it is a tester the node ignores Art-Net and sACN; the network is only up for the web page
 - ✅ **Responsive Design** - Works on desktop and mobile devices
 

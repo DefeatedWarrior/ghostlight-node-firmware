@@ -277,6 +277,10 @@ bool app_dmx_frame_source(uint8_t port, uint8_t *data, void *user_data)
 #endif
 #if CONFIG_NODE_TESTER
     if (g_app.tester) {
+        if (g_app.thru_from[port - 1]) {
+            /* pass-through: each frame received once, nothing in between */
+            return dmx_tester_thru_take(port, data, NULL);
+        }
         dmx_tester_get_levels(port, data);
         return true;
     }
@@ -319,6 +323,27 @@ static void feed_local_outputs(uint8_t in_port, const uint8_t *data)
     }
 }
 
+#if CONFIG_NODE_TESTER
+/* Tester pass-through: the ports that re-send input port @p in_port get its
+ * frame, with as many slots as it had, and send it now */
+static void feed_thru(uint8_t in_port, const uint8_t *data)
+{
+    for (int q = 1; q <= NPORTS; q++) {
+        if (g_app.thru_from[q - 1] != in_port || g_app.route[q - 1].mode != DMX_MODE_OUTPUT) continue;
+        uint16_t slots = dmx_handler_last_slot_count(in_port);
+        uint16_t want = slots < CONFIG_DMX_SLOTS_MIN ? CONFIG_DMX_SLOTS_MIN
+                      : slots > CONFIG_DMX_SLOTS_MAX ? CONFIG_DMX_SLOTS_MAX : slots;
+        dmx_output_timing_t t;
+        if (dmx_handler_get_output_timing(q, &t) == ESP_OK && t.slots != want) {
+            t.slots = want;   /* from the next frame (the output task applies it first) */
+            dmx_handler_set_output_timing(q, &t);
+        }
+        dmx_tester_thru_put(q, data, slots);
+        dmx_handler_trigger_output(q);
+    }
+}
+#endif
+
 // ============================================================================
 // DMX -> Network
 // ============================================================================
@@ -329,7 +354,10 @@ void app_on_dmx_input(uint8_t port, const uint8_t *data, size_t size, void *user
     (void)size;   /* always a full 512-slot buffer (dmx_handler fills in what a short frame leaves out) */
 #if CONFIG_NODE_TESTER
     if (g_app.tester) {
-        if (!app_selftest_running()) dmx_tester_on_frame(port, data);
+        if (!app_selftest_running()) {
+            dmx_tester_on_frame(port, data);
+            feed_thru(port, data);
+        }
         return;   /* tester: nothing goes to the network */
     }
 #endif

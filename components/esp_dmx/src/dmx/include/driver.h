@@ -8,6 +8,7 @@
 #pragma once
 
 #include "dmx/include/types.h"
+#include "dmx/include/tap.h"  // WIFIDMX: packet log
 
 #ifdef __cplusplus
 extern "C" {

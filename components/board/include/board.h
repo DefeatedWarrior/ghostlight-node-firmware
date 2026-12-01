@@ -72,8 +72,8 @@
 #ifndef BOARD_PORT_LED_GPIO
 #define BOARD_PORT_LED_GPIO     BOARD_NONE_PER_PORT
 #endif
-/* Per-port RS-485 bias switch (active high, low = no bias). The firmware
- * turns it on while the port drives the bus (output / RDM controller). */
+/* Per-port RS-485 bias switch (active high, low = no bias). Each port's
+ * bias setting drives it (off / on / auto), in main/app_bias.c */
 #ifndef BOARD_DMX_BIAS_GPIO
 #define BOARD_DMX_BIAS_GPIO     BOARD_NONE_PER_PORT
 #endif

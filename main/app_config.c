@@ -163,12 +163,42 @@ void app_apply_config(void)
         apply_loss_behavior(p, c, pc);
         /* patch / limit / park: node mode only, the tester sends raw levels */
         port_rules_set(p, g_app.tester ? NULL : pc->rules, g_app.tester ? 0 : pc->rule_count);
+        /* Line bias setting: live, the DMX driver isn't touched. Auto then
+         * follows the port as it starts and stops (app_bias.c) */
+        app_bias_setting(p, pc->bias, g_app.safe_mode);
+        /* Tester sniffer and pass-through: live too (the port runs as an
+         * input or an output either way) */
+        bool sniff = false;
+        uint8_t thru = 0;
+#if CONFIG_NODE_TESTER
+        if (g_app.tester) {
+            const uint8_t role = c->tester.ports[p - 1].role;
+            sniff = role == TESTER_ROLE_SNIFF;
+            if (role == TESTER_ROLE_THRU) {
+                int src = config_tester_thru_source(c, p);
+                thru = src ? (uint8_t)src : APP_THRU_NONE;
+            }
+        }
+#endif
+        dmx_handler_set_packet_log(p, sniff);
+        /* pass-through sets the slot count from its source: the port's own
+         * timing comes back with any change */
+        bool thru_changed = thru != g_app.thru_from[p - 1];
+        if (thru_changed) {
+            if (thru == APP_THRU_NONE) {
+                ESP_LOGW(TAG, "Port %d: pass-through, but no port receives", p);
+            } else if (thru) {
+                ESP_LOGI(TAG, "Port %d: pass-through of port %u", p, thru);
+            }
+            g_app.thru_from[p - 1] = thru;
+        }
 
         if (hw_locked) {
             continue;
         }
-        if (!hw_changed && (pc->out_rate_hz != old->out_rate_hz || pc->break_us != old->break_us ||
-                            pc->mab_us != old->mab_us || pc->out_slots != old->out_slots)) {
+        if (!hw_changed && (thru_changed || pc->out_rate_hz != old->out_rate_hz ||
+                            pc->break_us != old->break_us || pc->mab_us != old->mab_us ||
+                            pc->out_slots != old->out_slots)) {
             dmx_output_timing_t t = {
                 .rate_hz = pc->out_rate_hz, .break_us = pc->break_us,
                 .mab_us = pc->mab_us, .slots = pc->out_slots,

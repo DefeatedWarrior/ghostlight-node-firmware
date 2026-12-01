@@ -33,8 +33,8 @@ from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'components', 'web_server', 'web_ui')
 HIST_EDGES_MS = [20, 24, 28, 35, 50, 100, 250, 1000]
-ROLES = ['off', 'send', 'receive', 'rdm']
-FEATURES = ['ethernet', 'sacn', 'rdm', 'scenes', 'dmx_tools', 'web_log', 'mdns', 'tester', 'leds']
+ROLES = ['off', 'send', 'receive', 'rdm', 'sniff', 'thru']
+FEATURES = ['ethernet', 'sacn', 'rdm', 'scenes', 'dmx_tools', 'web_log', 'mdns', 'tester', 'leds', 'bias']
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('--port', type=int, default=8090)
@@ -73,6 +73,7 @@ def default_port(n):
         'local_inputs': [], 'local_only': False,
         'loss_behavior': -1, 'delta_output': False,
         'send_to': 'all', 'send_list': [],
+        'bias': 'auto',
     }
 
 
@@ -119,6 +120,8 @@ S = {
     'tester_levels': [bytearray(512) for _ in range(NP)],
     'tests': {},                     # port -> test dict
     'rx': [new_rx() for _ in range(NP)],
+    'thru': [{'in': 0, 'out': 0, 'replaced': 0} for _ in range(NP)],
+    'snlog': [None] * NP,          # sniffer packet log per port (sniff_*)
     'an': [new_an() for _ in range(NP)],
     'signal': [False] * NP,
     'frames_sent': [0] * NP,
@@ -175,13 +178,23 @@ def port_role(n):
 def port_mode(n):
     """dmx_mode_t the port runs with now"""
     if S['tester']:
-        return {'off': 0, 'send': 1, 'receive': 2, 'rdm': 3}[port_role(n)]
+        return {'off': 0, 'send': 1, 'receive': 2, 'rdm': 3, 'sniff': 2, 'thru': 1}[port_role(n)]
     m = S['config'][f'port{n}']['mode']
     return m if FEAT['rdm'] or m < 3 else 1
 
 
 def is_input(n):
     return port_mode(n) in (2, 4)
+
+
+def thru_source(n):
+    """config_tester_thru_source(): the port a pass-through port re-sends"""
+    if not S['tester'] or port_role(n) != 'thru':
+        return 0
+    for q in range(1, NP + 1):
+        if q != n and port_role(q) in ('receive', 'sniff'):
+            return q
+    return 0
 
 
 def timing(n):
@@ -283,6 +296,14 @@ def sim():
                     test = S['tests'].get(n)
                     if test:
                         frame = test_frame(test, t)
+                    elif S['tester'] and port_role(n) == 'thru':
+                        th = S['thru'][i]
+                        src = thru_source(n)
+                        if not src or not S['signal'][src - 1]:
+                            continue        # nothing came in: nothing goes out
+                        frame = bytearray(S['levels'][src - 1])
+                        th['in'] += 1
+                        th['out'] += 1
                     elif S['tester']:
                         frame = bytearray(S['tester_levels'][i])
                     else:
@@ -406,6 +427,7 @@ def system_info():
         'min_free_heap': 150112, 'uptime_sec': up, 'features': FEAT,
         'tester': {'available': FEAT['tester'], 'enabled': S['tester'], 'next_boot': bool(S['config']['tester']['enabled'])},
         'board_id': 'ghostlight-rev1',
+        **({'bias_ports': list(range(1, NP + 1))} if FEAT['bias'] else {}),
         **({'settings_notice': S['notice']} if S['notice'] else {}),
         **({'safe_mode': S['safe']} if S['safe'] else {}),
     }
@@ -453,6 +475,11 @@ def ports_status():
             'rdm_tod_valid': any(d['port'] == n for d in S['rdm']), 'output_active': mode in (1, 3),
             'sync': 'none', 'scene': 0, 'failsafe': False, 'timing': timing(n),
         }
+        if FEAT['bias']:
+            # like app_apply_config(): auto biases while the port transmits
+            b = pc.get('bias', 'auto')
+            o['bias'] = b
+            o['bias_on'] = not S['safe'] and (b == 'on' or (b == 'auto' and mode in (1, 3)))
         if n in S['tests']:
             o['test'] = test_json(n)
         if inp:
@@ -598,9 +625,132 @@ def tester_json():
             o['analysis'] = analysis_json(i)
         if S['tester']:
             o['rx'] = rx_json(i)
+        if S['tester'] and t['role'] == 'sniff':
+            o['log_levels'] = sniff_state(i)['levels']
+        if S['tester'] and t['role'] == 'thru':
+            o['thru_from'] = thru_source(n)
+            o['thru'] = dict(S['thru'][i])
         ports.append(o)
     return {'available': FEAT['tester'], 'enabled': S['tester'], 'next_boot': bool(S['config']['tester']['enabled']),
             'hist_edges_ms': HIST_EDGES_MS, 'ports': ports}
+
+
+# ---- Sniffer packet log (GET /api/tester/log) --------------------------------
+# A made-up line: a console sending DMX with RDM between the frames (GETs and
+# SETs to three fixtures, now and then a discovery pass with collisions, a
+# request nobody answers, a frame cut short), in the node's record format.
+
+SN_FIXTURES = [(0x4845, 0x00000101), (0x4845, 0x00000102), (0x7A70, 0x00C0FFEE)]
+SN_CONSOLE = (0x7FF0, 0x00000001)
+
+
+def sniff_state(i):
+    st = S['snlog'][i]
+    if st is None or st['role_epoch'] != S['config']['tester']['ports'][i]['role']:
+        old = st
+        st = {'epoch': (old['epoch'] + 1) if old else 1, 'role_epoch': S['config']['tester']['ports'][i]['role'],
+              'recs': [], 'seq': 0, 'clock': random.randint(0, 2**32 - 1), 'last': time.time(), 'tn': 0,
+              'levels': old['levels'] if old else False, 'levels_seen': 0, 'skipped': 0}
+        S['snlog'][i] = st
+    return st
+
+
+def rdm_bytes(cc, pid, dest, src, tn, pd=b'', resp_type=0):
+    ml = 24 + len(pd)
+    b = bytearray([0xCC, 0x01, ml]) + dest[0].to_bytes(2, 'big') + dest[1].to_bytes(4, 'big') + \
+        src[0].to_bytes(2, 'big') + src[1].to_bytes(4, 'big') + bytes([tn, resp_type if cc & 1 else 1, 0, 0, 0, cc]) + \
+        pid.to_bytes(2, 'big') + bytes([len(pd)]) + pd
+    return bytes(b + (sum(b) & 0xFFFF).to_bytes(2, 'big'))
+
+
+def dub_reply(uid):
+    raw = uid[0].to_bytes(2, 'big') + uid[1].to_bytes(4, 'big')
+    e = bytearray()
+    for x in raw:
+        e += bytes([x | 0xAA, x | 0x55])
+    cs = sum(e) & 0xFFFF
+    e += bytes([(cs >> 8) | 0xAA, (cs >> 8) | 0x55, (cs & 0xFF) | 0xAA, (cs & 0xFF) | 0x55])
+    return bytes([0xFE] * 7 + [0xAA]) + bytes(e)
+
+
+def sniff_add(st, data, done=None, flags=0, err_at=0, tail=b'', tail_gap=0, gap=200):
+    """One packet on the wire: its break after @p gap us of quiet"""
+    if done is None:
+        done = len(data)
+    st['clock'] = (st['clock'] + gap + 44) & 0xFFFFFFFF
+    tb = st['clock']
+    st['clock'] = (st['clock'] + len(data) * 44 + 12) & 0xFFFFFFFF
+    td = st['clock']
+    tt = tl = td
+    if tail:
+        tt = (td + tail_gap + 44) & 0xFFFFFFFF
+        tl = (tt + (len(tail) - 1) * 44) & 0xFFFFFFFF
+        st['clock'] = tl
+    st['seq'] += 1
+    whole = data + tail
+    keep = 300 if whole[:1] in (b'\xcc', b'\xfe', b'\xaa') else 33 if whole[:1] == b'\x00' else 64
+    st['recs'].append([st['seq'], len(whole), done, flags, err_at, min(255, st['skipped']), tb, td, tt, tl, whole[:keep].hex()])
+    st['skipped'] = 0
+
+
+def sniff_frame(st, i, slots=512):
+    st['clock'] = (st['clock'] + 1000) & 0xFFFFFFFF
+    if st['levels']:
+        sniff_add(st, b'\x00' + bytes(S['levels'][i][:slots]), gap=100)
+    else:
+        st['clock'] = (st['clock'] + (slots + 1) * 44 + 200) & 0xFFFFFFFF
+        st['levels_seen'] += 1
+        st['skipped'] += 1
+
+
+def sniff_run(i):
+    """Make up what the line carried since the last look"""
+    st = sniff_state(i)
+    now = time.time()
+    frames = min(200, int((now - st['last']) * 40))
+    if frames <= 0:
+        return st
+    st['last'] = now
+    for _ in range(frames):
+        sniff_frame(st, i)
+        r = random.random()
+        st['tn'] = (st['tn'] + 1) & 0xFF
+        fx = random.choice(SN_FIXTURES)
+        if r < 0.25:
+            pid, pd = random.choice([(0x00F0, b''), (0x0060, b''), (0x0082, b''), (0x1000, b''), (0x0200, b'\x00')])
+            sniff_add(st, rdm_bytes(0x20, pid, fx, SN_CONSOLE, st['tn'], pd))
+            if fx[0] == 0x7A70 and random.random() < 0.3:
+                continue        # this one misses requests now and then: no reply
+            answer = {0x00F0: (101 + SN_FIXTURES.index(fx) * 16).to_bytes(2, 'big'),
+                      0x0060: bytes.fromhex('01000a0b0101000102030010010201010000') + b'\x00',
+                      0x0082: b'Wash ' + str(SN_FIXTURES.index(fx) + 1).encode(),
+                      0x1000: b'\x00'}.get(pid)
+            turn = random.choice([210, 260, 330, 480]) if fx[0] != 0x7A70 else random.choice([900, 1800, 2400])
+            if answer is None:
+                sniff_add(st, rdm_bytes(0x21, pid, SN_CONSOLE, fx, st['tn'], b'\x00\x00', resp_type=2), gap=turn)
+            else:
+                sniff_add(st, rdm_bytes(0x21, pid, SN_CONSOLE, fx, st['tn'], answer), gap=turn)
+        elif r < 0.30:
+            sniff_add(st, rdm_bytes(0x30, 0x1000, fx, SN_CONSOLE, st['tn'], b'\x01'))
+            sniff_add(st, rdm_bytes(0x31, 0x1000, SN_CONSOLE, fx, st['tn']), gap=random.choice([220, 300]))
+        elif r < 0.34:
+            lo, hi = (0, 0), (0xFFFF, 0xFFFFFFFF)
+            pd = lo[0].to_bytes(2, 'big') + lo[1].to_bytes(4, 'big') + hi[0].to_bytes(2, 'big') + hi[1].to_bytes(4, 'big')
+            req = rdm_bytes(0x10, 0x0001, (0xFFFF, 0xFFFFFFFF), SN_CONSOLE, st['tn'], pd)
+            k = random.random()
+            if k < 0.4:         # several answer at once
+                a, b = dub_reply(SN_FIXTURES[0]), dub_reply(SN_FIXTURES[2])
+                sniff_add(st, req, tail=bytes(x & y for x, y in zip(a, b)), tail_gap=250)
+            elif k < 0.8:
+                sniff_add(st, req, tail=dub_reply(random.choice(SN_FIXTURES)), tail_gap=280)
+            else:
+                sniff_add(st, req)
+        elif r < 0.345:
+            sniff_add(st, b'\x00' + bytes(S['levels'][i][:200]), done=0)     # cut short
+        elif r < 0.348:
+            sniff_add(st, b'\x17\x00\x20Scene 12 GO', done=0)
+    st['recs'] = st['recs'][-160:]     # about what the node's 6 KB keep
+    return st
 
 
 def merge(dst, src):
@@ -785,6 +935,9 @@ class H(SimpleHTTPRequestHandler):
                     if n in lp:
                         raise Err(400, 'A port cannot take its own DMX input')
                     b[f'port{n}']['local_inputs'] = sorted(set(lp))
+                bias = (b.get(f'port{n}') or {}).get('bias')
+                if bias is not None and bias not in ('off', 'on', 'auto'):
+                    raise Err(400, 'Bias must be "off", "on" or "auto"')
             merge(cfg, b)
             for n in range(1, NP + 1):
                 pc = cfg[f'port{n}']
@@ -947,11 +1100,31 @@ class H(SimpleHTTPRequestHandler):
                 for c in range(a, z + 1):
                     lv[c - 1] = v
             return {'status': 'ok'}
+        if p == '/api/tester/log' and m == 'GET':
+            if not S['tester']:
+                raise Err(409, 'The node is not in DMX tester mode')
+            n = int(q.get('port', 1))
+            if port_role(n) != 'sniff':
+                return {'port': n, 'on': False, 'epoch': 0, 'levels': False}
+            st = sniff_run(n - 1)
+            frm = max(1, int(q.get('from', 1)))
+            recs = [r for r in st['recs'] if r[0] >= frm][:400]
+            first = st['recs'][0][0] if st['recs'] else st['seq'] + 1
+            return {'port': n, 'on': True, 'epoch': st['epoch'], 'levels': st['levels'], 'first': first,
+                    'last': st['seq'], 'levels_seen': st['levels_seen'], 'now': st['clock'], 'recs': recs,
+                    'next': recs[-1][0] + 1 if recs else max(frm if frm <= st['seq'] + 1 else st['seq'] + 1, first)}
+        if p == '/api/tester/log':
+            n = int(b.get('port', 0))
+            if not 1 <= n <= NP or not isinstance(b.get('levels'), bool):
+                raise Err(400, 'port and levels (true / false) required')
+            sniff_state(n - 1)['levels'] = b['levels']
+            return {'status': 'ok'}
         if p == '/api/tester/reset':
             n = int(b.get('port', 0))
             for k in ([n] if n else range(1, NP + 1)):
                 S['rx'][k - 1] = new_rx()
                 S['an'][k - 1] = new_an()
+                S['thru'][k - 1] = {'in': 0, 'out': 0, 'replaced': 0}
             return {'status': 'ok'}
 
         if p == '/api/diag/log':

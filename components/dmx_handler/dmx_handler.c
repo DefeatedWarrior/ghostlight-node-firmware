@@ -44,7 +44,9 @@ static const int8_t k_uart[DMX_PORT_MAX]    = BOARD_DMX_UART;
 static const int8_t k_tx_pin[DMX_PORT_MAX]  = BOARD_DMX_TX_GPIO;
 static const int8_t k_rx_pin[DMX_PORT_MAX]  = BOARD_DMX_RX_GPIO;
 static const int8_t k_dir_pin[DMX_PORT_MAX] = BOARD_DMX_DIR_GPIO;
-static const int8_t k_bias_pin[DMX_PORT_MAX] = BOARD_DMX_BIAS_GPIO;
+/* The line bias switches (BOARD_DMX_BIAS_GPIO) are not driven here:
+ * main/app_bias.c does, from the port's bias setting and the start / stop
+ * notices (dmx_handler_register_state_callback) */
 
 /* Output tasks pull from the merge engine, which also logs there (all
  * sources lost, sync): 4 KB left 496 bytes free on the S3 */
@@ -121,6 +123,13 @@ typedef struct {
     volatile uint32_t timing_until_ms;  /* break/MAB measurement end (0 = off) */
     bool sniffer_on;
 
+    /* Packet log (dmx_handler_set_packet_log). log_ring is set while the
+     * driver writes it: under data_mutex, so a reader never sees it freed. */
+    bool log_wanted;
+    bool log_levels;
+    uint8_t *log_ring;
+    uint32_t log_epoch;
+
     rdm_device_t *devices;          /* device_count long (data_mutex) */
     uint8_t dev_misses[DMX_MAX_DEVICES];    /* background passes that missed it */
     uint8_t device_count;
@@ -144,7 +153,16 @@ static struct {
     bool initialized;
     SemaphoreHandle_t state_mutex;
     port_t ports[DMX_PORT_MAX];
+    dmx_port_state_callback_t state_cb;
+    void *state_ctx;
 } s_dmx;
+
+/* Caller holds state_mutex */
+static void notify_state(const port_t *p, bool running)
+{
+    dmx_port_state_callback_t cb = s_dmx.state_cb;
+    if (cb) cb(p->port_num, running, p->mode, s_dmx.state_ctx);
+}
 
 static port_t *get_port(uint8_t port)
 {
@@ -622,17 +640,6 @@ static void input_task(void *arg)
     vTaskDelete(NULL);
 }
 
-/* Line bias (boards with a bias switch): on while the port drives the bus.
- * E1.20 has the controller bias the line, so RDM response windows (nobody
- * driving) read as idle instead of noise. */
-static void set_bias(const port_t *p, bool on)
-{
-    int pin = k_bias_pin[p->port_num - 1];
-    if (pin >= 0) {
-        gpio_set_level(pin, on ? 1 : 0);
-    }
-}
-
 /*
  * Removing the driver under a running task would crash it, and starting the
  * port again would give the port two tasks: so wait for as long as it takes.
@@ -646,13 +653,16 @@ static void wait_task_stopped(const port_t *p, SemaphoreHandle_t done, const cha
     }
 }
 
+static void log_start(port_t *p);
+static void log_stop(port_t *p);
+
 /* Caller holds state_mutex */
 static void stop_port_locked(port_t *p)
 {
     if (!p->is_active) {
         return;
     }
-    set_bias(p, false);
+    notify_state(p, false);   /* the bias goes before the port stops driving */
 
     /* Discovery, the DMX tasks and RDM requests all use the driver. Ask
      * discovery to stop, then stop the DMX task first: a busy output task
@@ -677,6 +687,8 @@ static void stop_port_locked(port_t *p)
                                  pdMS_TO_TICKS(2000)) & DISC_IDLE_BIT)) {
         ESP_LOGW(TAG, "Port %u: waiting for RDM discovery to stop", p->port_num);
     }
+
+    log_stop(p);
 
     /* Holding the bus: no RDM request is half-way through (they check
      * rdm_bus_ok() once they have it) */
@@ -727,11 +739,6 @@ esp_err_t dmx_handler_init(void)
             return ESP_ERR_NO_MEM;
         }
         xEventGroupSetBits(p->disc_events, DISC_IDLE_BIT);
-        if (k_bias_pin[i] >= 0) {
-            gpio_reset_pin(k_bias_pin[i]);
-            gpio_set_direction(k_bias_pin[i], GPIO_MODE_OUTPUT);
-            gpio_set_level(k_bias_pin[i], 0);   /* no bias until a port drives the bus */
-        }
     }
 
     s_dmx.initialized = true;
@@ -839,6 +846,7 @@ esp_err_t dmx_handler_start_port(uint8_t port)
     p->stats.signal_present = false;
     analysis_clear(p);
     p->an.timing_on = false;
+    log_start(p);   /* before the input task: from the first packet */
 
     char name[16];
     BaseType_t ok;
@@ -855,6 +863,7 @@ esp_err_t dmx_handler_start_port(uint8_t port)
         p->run = false;
         p->out_task = NULL;
         p->in_task = NULL;
+        log_stop(p);
         uninstall_driver(p);
         xSemaphoreGive(s_dmx.state_mutex);
         ESP_LOGE(TAG, "Port %u: task create failed", port);
@@ -862,7 +871,7 @@ esp_err_t dmx_handler_start_port(uint8_t port)
     }
 
     p->is_active = true;
-    set_bias(p, is_output_mode(p->mode));
+    notify_state(p, true);
     xSemaphoreGive(s_dmx.state_mutex);
     ESP_LOGI(TAG, "Port %u started", port);
     return ESP_OK;
@@ -942,6 +951,99 @@ esp_err_t dmx_handler_measure_timing(uint8_t port, uint32_t seconds)
     if (seconds && until == 0) until = 1;
     p->timing_until_ms = until;   /* the input task switches the sniffer */
     return ESP_OK;
+}
+
+// ============================================================================
+// Packet log (the tester's sniffer)
+// ============================================================================
+
+/* Caller holds state_mutex; the driver is installed and the port an input */
+static void log_start(port_t *p)
+{
+    if (p->log_ring || !p->log_wanted || !is_input_mode(p->mode)) return;
+    uint8_t *ring = heap_caps_malloc(DMX_PACKET_LOG_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!ring) {
+        ESP_LOGW(TAG, "Port %u: no memory for the packet log", p->port_num);
+        return;
+    }
+    dmx_tap_levels(p->dmx_num, p->log_levels);
+    if (!dmx_tap_start(p->dmx_num, ring, DMX_PACKET_LOG_SIZE)) {
+        free(ring);
+        return;
+    }
+    xSemaphoreTake(p->data_mutex, portMAX_DELAY);
+    p->log_ring = ring;
+    p->log_epoch++;
+    xSemaphoreGive(p->data_mutex);
+    ESP_LOGI(TAG, "Port %u: packet log on", p->port_num);
+}
+
+/* Caller holds state_mutex; before the driver goes */
+static void log_stop(port_t *p)
+{
+    if (!p->log_ring) return;
+    xSemaphoreTake(p->data_mutex, portMAX_DELAY);
+    dmx_tap_stop(p->dmx_num);
+    uint8_t *ring = p->log_ring;
+    p->log_ring = NULL;
+    xSemaphoreGive(p->data_mutex);
+    free(ring);
+    ESP_LOGI(TAG, "Port %u: packet log off", p->port_num);
+}
+
+esp_err_t dmx_handler_set_packet_log(uint8_t port, bool on)
+{
+    port_t *p = get_port(port);
+    if (!p) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_dmx.state_mutex, portMAX_DELAY);
+    p->log_wanted = on;
+    if (p->is_active) {
+        if (on) log_start(p);
+        else log_stop(p);
+    }
+    xSemaphoreGive(s_dmx.state_mutex);
+    return ESP_OK;
+}
+
+esp_err_t dmx_handler_set_packet_log_levels(uint8_t port, bool levels)
+{
+    port_t *p = get_port(port);
+    if (!p) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_dmx.state_mutex, portMAX_DELAY);
+    p->log_levels = levels;
+    if (p->log_ring) dmx_tap_levels(p->dmx_num, levels);
+    xSemaphoreGive(s_dmx.state_mutex);
+    return ESP_OK;
+}
+
+bool dmx_handler_packet_log_levels(uint8_t port)
+{
+    port_t *p = get_port(port);
+    return p && p->log_levels;
+}
+
+uint16_t dmx_handler_last_slot_count(uint8_t port)
+{
+    port_t *p = get_port(port);
+    return p ? p->stats.last_slot_count : 0;
+}
+
+esp_err_t dmx_handler_read_packet_log(uint8_t port, uint32_t from_seq, void *dest, size_t size,
+                                      size_t *len, dmx_tap_info_t *info, uint32_t *epoch)
+{
+    port_t *p = get_port(port);
+    if (len) *len = 0;
+    if (!p || !dest) return ESP_ERR_INVALID_ARG;
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(p->data_mutex, portMAX_DELAY);
+    if (epoch) *epoch = p->log_epoch;
+    if (p->log_ring) {
+        size_t n = dmx_tap_read(p->dmx_num, from_seq, dest, size, info);
+        if (len) *len = n;
+        ret = ESP_OK;
+    }
+    xSemaphoreGive(p->data_mutex);
+    return ret;
 }
 
 esp_err_t dmx_handler_get_levels(uint8_t port, uint8_t data[DMX_CHANNEL_COUNT])
@@ -1845,6 +1947,13 @@ esp_err_t dmx_handler_register_discovery_callback(uint8_t port,
     p->disc_ctx = user_data;
     p->disc_cb = callback;
     return ESP_OK;
+}
+
+void dmx_handler_register_state_callback(dmx_port_state_callback_t callback, void *user_data)
+{
+    s_dmx.state_cb = NULL;
+    s_dmx.state_ctx = user_data;
+    s_dmx.state_cb = callback;
 }
 
 esp_err_t dmx_handler_register_identify_callback(uint8_t port,

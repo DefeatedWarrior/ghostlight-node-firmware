@@ -141,6 +141,12 @@ typedef void (*rdm_discovery_callback_t)(uint8_t port, uint8_t device_count, boo
 typedef bool (*dmx_frame_source_t)(uint8_t port, uint8_t *data, void *user_data);
 /** RDM responder identify state changed */
 typedef void (*dmx_identify_callback_t)(uint8_t port, bool identify, void *user_data);
+/** A port started (@p running true, in @p mode) or is about to stop (false,
+ *  before it lets go of the line). Called with the handler's state lock
+ *  held, from whichever task starts or stops the port: keep it short and
+ *  don't call back into the handler. */
+typedef void (*dmx_port_state_callback_t)(uint8_t port, bool running, dmx_mode_t mode,
+                                          void *user_data);
 
 esp_err_t dmx_handler_init(void);
 esp_err_t dmx_handler_deinit(void);
@@ -166,6 +172,33 @@ esp_err_t dmx_handler_reset_analysis(uint8_t port);
  * full DMX rate), so it always switches itself off again (max 600 s).
  */
 esp_err_t dmx_handler_measure_timing(uint8_t port, uint32_t seconds);
+
+/**
+ * Packet log of an input port (the DMX tester's sniffer): every packet on the
+ * line, RDM requests and replies (discovery replies too), other start codes,
+ * frames cut short or damaged, with their timing (esp_dmx dmx/include/tap.h).
+ * Whole level frames are only counted unless @p levels.
+ *
+ * The log takes DMX_PACKET_LOG_SIZE bytes of internal RAM while it is on.
+ * "On" is kept across stop / start; the log runs while the port runs as an
+ * input (it starts empty each time, with a new epoch).
+ */
+#define DMX_PACKET_LOG_SIZE 6144
+esp_err_t dmx_handler_set_packet_log(uint8_t port, bool on);
+/** Log whole level frames too (live; kept like "on") */
+esp_err_t dmx_handler_set_packet_log_levels(uint8_t port, bool levels);
+bool dmx_handler_packet_log_levels(uint8_t port);
+/**
+ * Records numbered @p from_seq on, whole ones, into @p dest (see
+ * dmx_tap_read()). @p epoch changes whenever the log starts again, which
+ * numbers its records from 1 again. ESP_ERR_INVALID_STATE if the log is not
+ * running (*len 0).
+ */
+esp_err_t dmx_handler_read_packet_log(uint8_t port, uint32_t from_seq, void *dest, size_t size,
+                                      size_t *len, dmx_tap_info_t *info, uint32_t *epoch);
+
+/** Slots of the last level frame an input port received (0 = none yet) */
+uint16_t dmx_handler_last_slot_count(uint8_t port);
 
 /** Last frame put on the wire (output ports) or received (input ports) */
 esp_err_t dmx_handler_get_levels(uint8_t port, uint8_t data[DMX_CHANNEL_COUNT]);
@@ -232,6 +265,8 @@ esp_err_t dmx_handler_register_discovery_callback(uint8_t port,
 esp_err_t dmx_handler_register_identify_callback(uint8_t port,
                                                  dmx_identify_callback_t callback,
                                                  void *user_data);
+/** One callback for every port (the line bias follows it), NULL to remove */
+void dmx_handler_register_state_callback(dmx_port_state_callback_t callback, void *user_data);
 
 #ifdef __cplusplus
 }

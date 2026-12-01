@@ -11,6 +11,9 @@
  *   POST /api/tester/levels            {"port":1,"start":1,"values":[255,0,...]} or
  *                                      {"port":1,"first":1,"last":512,"value":0}
  *   POST /api/tester/reset             {"port":2} (0 = every port): statistics start again
+ *   GET  /api/tester/log?port=N&from=S  a sniffer port's packet log, records S on
+ *                                      (see log_get())
+ *   POST /api/tester/log               {"port":1,"levels":true}: log whole level frames too
  *
  * Tester mode itself is switched at start-up only (main.c), so the mode
  * route saves the setting and restarts. Everything else needs the node to
@@ -156,6 +159,17 @@ static esp_err_t tester_get(httpd_req_t *req)
         if (dmx_handler_get_analysis(p, &an) == ESP_OK) {
             web_analysis_to_json(cJSON_AddObjectToObject(o, "analysis"), &an);
         }
+        if (t->role == TESTER_ROLE_SNIFF) {
+            cJSON_AddBoolToObject(o, "log_levels", dmx_handler_packet_log_levels(p));
+        }
+        dmx_tester_thru_stats_t ts;
+        if (t->role == TESTER_ROLE_THRU && dmx_tester_get_thru_stats(p, &ts) == ESP_OK) {
+            cJSON_AddNumberToObject(o, "thru_from", config_tester_thru_source(c, p));
+            cJSON *j = cJSON_AddObjectToObject(o, "thru");
+            cJSON_AddNumberToObject(j, "in", ts.in);
+            cJSON_AddNumberToObject(j, "out", ts.out);
+            cJSON_AddNumberToObject(j, "replaced", ts.replaced);
+        }
         if (on) {
             cJSON *rx = rx_stats_json(p);
             if (rx) cJSON_AddItemToObject(o, "rx", rx);
@@ -290,7 +304,12 @@ static esp_err_t port_post(httpd_req_t *req)
 #endif
         if (role < 0) {
             cJSON_Delete(body);
-            web_send_error(req, 400, "role must be off, send, receive or rdm");
+            web_send_error(req, 400, "role must be off, send, receive, rdm, sniff or thru");
+            return ESP_OK;
+        }
+        if (role == TESTER_ROLE_THRU && CONFIG_DMX_PORTS < 2) {
+            cJSON_Delete(body);
+            web_send_error(req, 400, "Pass-through needs a second port to take the DMX from");
             return ESP_OK;
         }
     }
@@ -382,6 +401,127 @@ static esp_err_t reset_post(httpd_req_t *req)
 }
 
 // ============================================================================
+// GET /api/tester/log?port=N&from=S
+// ============================================================================
+
+/*
+ * {"port":1,"on":true,"epoch":2,"levels":false,"first":12,"last":40,
+ *  "levels_seen":5021,"now":123456789,
+ *  "recs":[[seq,len,done_len,flags,err_at,skipped,t_break,t_done,t_tail,t_last,"hex"],...],
+ *  "next":41}
+ *
+ * One array per record (dmx_tap_record_t), its kept bytes in hex. Times are
+ * microseconds on the node's clock (low 32 bits: use differences, "now" is
+ * the same clock). "next" is the "from" of the next request; when "epoch"
+ * changes the log started again, from record 1. "first" is the oldest record
+ * still kept: asking from before it means records were overwritten.
+ */
+#define LOG_CHUNK      1536   /* records per read of the ring */
+#define LOG_MAX_RECS   400    /* per response */
+
+static esp_err_t log_get(httpd_req_t *req)
+{
+    if (!tester_ready(req)) return ESP_OK;
+    char q[48], v[12];
+    int port = 0;
+    uint32_t from = 1;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "port", v, sizeof(v)) == ESP_OK) port = atoi(v);
+        if (httpd_query_key_value(q, "from", v, sizeof(v)) == ESP_OK) from = (uint32_t)strtoul(v, NULL, 10);
+    }
+    if (port < 1 || port > CONFIG_DMX_PORTS) {
+        web_send_error(req, 400, "port=1..N required");
+        return ESP_OK;
+    }
+    if (from == 0) from = 1;
+
+    struct {
+        uint8_t rec[LOG_CHUNK];
+        char hex[2 * DMX_TAP_KEEP_RDM + 1];
+    } *b = malloc(sizeof(*b));
+    if (!b) {
+        web_send_error(req, 500, "Out of memory");
+        return ESP_OK;
+    }
+    dmx_tap_info_t info;
+    size_t n = 0;
+    uint32_t epoch = 0;
+    bool on = dmx_handler_read_packet_log((uint8_t)port, from, b->rec, sizeof(b->rec), &n, &info,
+                                          &epoch) == ESP_OK;
+    web_stream_t *w = web_stream_begin(req);
+    if (!w) {
+        free(b);
+        return ESP_OK;
+    }
+    web_stream_printf(w, "{\"port\":%d,\"on\":%s,\"epoch\":%u,\"levels\":%s", port,
+                      on ? "true" : "false", (unsigned)epoch,
+                      dmx_handler_packet_log_levels((uint8_t)port) ? "true" : "false");
+    if (on) {
+        web_stream_printf(w, ",\"first\":%u,\"last\":%u,\"levels_seen\":%u,\"now\":%u,\"recs\":[",
+                          (unsigned)info.first_seq, (unsigned)info.last_seq,
+                          (unsigned)info.levels_seen, (unsigned)info.now);
+        /* what was there when this began; newer records wait for the next request */
+        const uint32_t last = info.last_seq;
+        const char *sep = "";
+        int count = 0;
+        for (;;) {
+            for (size_t at = 0; at + sizeof(dmx_tap_record_t) <= n;) {
+                dmx_tap_record_t r;
+                memcpy(&r, &b->rec[at], sizeof(r));
+                if (r.size < sizeof(r) || at + r.size > n) break;
+                const uint8_t *d = &b->rec[at + sizeof(r)];
+                size_t kept = r.kept <= DMX_TAP_KEEP_RDM ? r.kept : DMX_TAP_KEEP_RDM;
+                for (size_t i = 0; i < kept; i++) {
+                    static const char hx[] = "0123456789abcdef";
+                    b->hex[2 * i] = hx[d[i] >> 4];
+                    b->hex[2 * i + 1] = hx[d[i] & 15];
+                }
+                b->hex[2 * kept] = '\0';
+                web_stream_printf(w, "%s[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,\"%s\"]", sep, (unsigned)r.seq,
+                                  r.len, r.done_len, r.flags, r.err_at, r.skipped, (unsigned)r.t_break,
+                                  (unsigned)r.t_done, (unsigned)r.t_tail, (unsigned)r.t_last, b->hex);
+                sep = ",";
+                count++;
+                at += r.size;
+            }
+            from = info.next_seq;
+            if (n == 0 || count >= LOG_MAX_RECS || (int32_t)(from - last) > 0) break;
+            if (dmx_handler_read_packet_log((uint8_t)port, from, b->rec, sizeof(b->rec), &n, &info,
+                                            NULL) != ESP_OK) {
+                break;
+            }
+        }
+        web_stream_printf(w, "],\"next\":%u", (unsigned)from);
+    }
+    web_stream_printf(w, "}");
+    free(b);
+    return web_stream_end(w);
+}
+
+// ============================================================================
+// POST /api/tester/log
+// ============================================================================
+
+static esp_err_t log_post(httpd_req_t *req)
+{
+    if (!tester_ready(req)) return ESP_OK;
+    cJSON *body = web_read_json(req);
+    if (!body) return ESP_OK;
+    int port = body_port(body);
+    const cJSON *jl = cJSON_GetObjectItemCaseSensitive(body, "levels");
+    bool ok = port >= 1 && port <= CONFIG_DMX_PORTS && cJSON_IsBool(jl);
+    bool levels = cJSON_IsTrue(jl);
+    cJSON_Delete(body);
+    if (!ok) {
+        web_send_error(req, 400, "port and levels (true / false) required");
+        return ESP_OK;
+    }
+    dmx_handler_set_packet_log_levels((uint8_t)port, levels);
+    send_status_ok(req);
+    return ESP_OK;
+}
+
+// ============================================================================
 // Registration
 // ============================================================================
 
@@ -394,6 +534,8 @@ void web_tester_register(httpd_handle_t server)
         { .uri = "/api/tester/port",      .method = HTTP_POST, .handler = port_post },
         { .uri = "/api/tester/levels",    .method = HTTP_POST, .handler = levels_post },
         { .uri = "/api/tester/reset",     .method = HTTP_POST, .handler = reset_post },
+        { .uri = "/api/tester/log",       .method = HTTP_GET,  .handler = log_get },
+        { .uri = "/api/tester/log",       .method = HTTP_POST, .handler = log_post },
     };
     _Static_assert(sizeof(routes) / sizeof(routes[0]) == WEB_TESTER_ROUTES, "update WEB_TESTER_ROUTES");
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

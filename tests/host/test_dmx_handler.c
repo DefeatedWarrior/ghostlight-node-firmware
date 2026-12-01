@@ -137,6 +137,34 @@ const rdm_uid_t *rdm_uid_get(dmx_port_t n)
     return &me;
 }
 bool rdm_send_response(dmx_port_t n) { (void)n; return true; }
+
+/* the packet log (esp_dmx tap.c) */
+static struct { void *ring; size_t size; bool levels; int starts, stops; uint32_t from; } tap;
+bool dmx_tap_start(dmx_port_t n, void *ring, size_t size)
+{
+    (void)n;
+    if (!drv.installed[n]) return false;
+    tap.ring = ring;
+    tap.size = size;
+    tap.starts++;
+    return true;
+}
+void dmx_tap_stop(dmx_port_t n)
+{
+    (void)n;
+    if (!drv.installed[n]) drv.commit_after_delete++;   /* would touch a freed driver */
+    tap.ring = NULL;
+    tap.stops++;
+}
+void dmx_tap_levels(dmx_port_t n, bool levels) { (void)n; tap.levels = levels; }
+size_t dmx_tap_read(dmx_port_t n, uint32_t from, void *d, size_t size, dmx_tap_info_t *info)
+{
+    (void)n; (void)size;
+    tap.from = from;
+    if (info) *info = (dmx_tap_info_t){.first_seq = 1, .next_seq = 3, .last_seq = 2};
+    memset(d, 0xAB, 4);
+    return 4;
+}
 size_t rdm_get_identify_device(dmx_port_t n, bool *i) { (void)n; *i = false; return 1; }
 
 /* the raw relay's line */
@@ -842,6 +870,119 @@ static void test_set_ack_timer_is_taken(void)
     CHECK_EQ(dmx_handler_rdm_set(1, fx[0].u, 0x1000, &on, 1), ESP_ERR_TIMEOUT);
 }
 
+/* ---- port state notices (the line bias follows them) -------------------- */
+
+static struct { uint8_t port; bool running; dmx_mode_t mode; } s_st[8];
+static int s_nst;
+
+static void on_state(uint8_t port, bool running, dmx_mode_t mode, void *ctx)
+{
+    (void)ctx;
+    if (s_nst < 8) {
+        s_st[s_nst].port = port;
+        s_st[s_nst].running = running;
+        s_st[s_nst].mode = mode;
+    }
+    s_nst++;
+}
+
+static void test_state_notices(void)
+{
+    s_nst = 0;
+    dmx_handler_register_state_callback(on_state, NULL);
+    configure(DMX_MODE_INPUT);              /* stops the running RDM controller */
+    CHECK_EQ(s_nst, 1);
+    CHECK_EQ(s_st[0].port, 1);
+    CHECK(!s_st[0].running);
+    CHECK_EQ(s_st[0].mode, DMX_MODE_RDM_MASTER);   /* the mode it was driving in */
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(s_nst, 2);
+    CHECK(s_st[1].running);
+    CHECK_EQ(s_st[1].mode, DMX_MODE_INPUT);
+    configure(DMX_MODE_OUTPUT);
+    CHECK_EQ(s_nst, 3);
+    CHECK(!s_st[2].running);
+    /* a port that fails to start never reports running */
+    drv.install_fail = 1;
+    CHECK(dmx_handler_start_port(1) != ESP_OK);
+    CHECK_EQ(s_nst, 3);
+    drv.install_fail = 0;
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(s_nst, 4);
+    CHECK(s_st[3].running);
+    CHECK_EQ(s_st[3].mode, DMX_MODE_OUTPUT);
+    /* stopping a stopped port says nothing */
+    xSemaphoreGive(P1->out_done);           /* the task we don't run */
+    xSemaphoreGive(P1->in_done);
+    CHECK_EQ(dmx_handler_stop_port(1), ESP_OK);
+    CHECK_EQ(s_nst, 5);
+    CHECK(!s_st[4].running);
+    dmx_handler_stop_port(1);
+    CHECK_EQ(s_nst, 5);
+    dmx_handler_register_state_callback(NULL, NULL);
+}
+
+/* ---- the packet log (the tester's sniffer) ----------------------------- */
+
+static void test_packet_log(void)
+{
+    uint8_t buf[16];
+    size_t len = 99;
+    uint32_t epoch = 0;
+    dmx_tap_info_t info;
+    memset(&tap, 0, sizeof(tap));
+    /* off: nothing to read */
+    CHECK_EQ(dmx_handler_read_packet_log(1, 1, buf, sizeof(buf), &len, &info, &epoch),
+             ESP_ERR_INVALID_STATE);
+    CHECK_EQ(len, 0);
+    /* wanted on an RDM controller: waits for an input */
+    CHECK_EQ(dmx_handler_set_packet_log(1, true), ESP_OK);
+    CHECK_EQ(tap.starts, 0);
+    configure(DMX_MODE_INPUT);
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(tap.starts, 1);
+    CHECK_EQ(tap.size, DMX_PACKET_LOG_SIZE);
+    CHECK(!tap.levels);
+    CHECK_EQ(dmx_handler_read_packet_log(1, 7, buf, sizeof(buf), &len, &info, &epoch), ESP_OK);
+    CHECK_EQ(len, 4);
+    CHECK_EQ(tap.from, 7);
+    CHECK_EQ(info.next_seq, 3);
+    uint32_t first = epoch;
+    CHECK(first != 0);
+    /* levels: live, without a restart of the log */
+    CHECK_EQ(dmx_handler_set_packet_log_levels(1, true), ESP_OK);
+    CHECK(tap.levels);
+    CHECK(dmx_handler_packet_log_levels(1));
+    CHECK_EQ(tap.starts, 1);
+    /* a restart of the port is a new log */
+    configure(DMX_MODE_INPUT);
+    CHECK_EQ(tap.stops, 1);
+    CHECK_EQ(drv.commit_after_delete, 0);    /* stopped before the driver went */
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(tap.starts, 2);
+    CHECK(tap.levels);
+    dmx_handler_read_packet_log(1, 1, buf, sizeof(buf), &len, &info, &epoch);
+    CHECK(epoch != first);
+    /* not on an output */
+    configure(DMX_MODE_OUTPUT);
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(tap.starts, 2);
+    CHECK_EQ(dmx_handler_read_packet_log(1, 1, buf, sizeof(buf), &len, &info, &epoch),
+             ESP_ERR_INVALID_STATE);
+    /* switched off while running */
+    configure(DMX_MODE_INPUT);
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(tap.starts, 3);
+    CHECK_EQ(dmx_handler_set_packet_log(1, false), ESP_OK);
+    CHECK_EQ(tap.stops, 3);
+    CHECK(tap.ring == NULL);
+    CHECK_EQ(dmx_handler_read_packet_log(1, 1, buf, sizeof(buf), &len, &info, &epoch),
+             ESP_ERR_INVALID_STATE);
+    configure(DMX_MODE_INPUT);
+    CHECK_EQ(dmx_handler_start_port(1), ESP_OK);
+    CHECK_EQ(tap.starts, 3);                  /* stays off */
+}
+
 /* ---- driver installs and saving ---------------------------------------- */
 
 static void test_install_on_dmx_core(void)
@@ -937,6 +1078,8 @@ int main(void)
     RUN(test_relay_refuses_others);
     RUN(test_relay_queued_message);
     RUN(test_relay_only_requests);
+    RUN(test_state_notices);
+    RUN(test_packet_log);
     RUN(test_install_on_dmx_core);
     RUN(test_install_without_the_task);
     RUN(test_install_fails);

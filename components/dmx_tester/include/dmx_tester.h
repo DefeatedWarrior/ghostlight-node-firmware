@@ -11,12 +11,15 @@
  * - Receive ports feed every frame in, and this keeps per-channel
  *   statistics (lowest, highest, number of changes, changed in the last
  *   second: the flicker watch), the time between frames (average, jitter,
- *   histogram) and how often the signal was lost.
+ *   histogram) and how often the signal was lost. Sniffer ports are receive
+ *   ports that also keep a packet log (dmx_handler_set_packet_log()).
+ * - Pass-through ports send each level frame their source port received,
+ *   once, as soon as it is there (dmx_tester_thru_put() / _take()).
  *
  * The rest of the analysis (refresh rate, slot count, start codes, break /
  * MAB, framing errors) comes from dmx_handler_get_analysis().
  *
- * Memory (about 4.5 KB per port) is only allocated when tester mode is on.
+ * Memory (about 5 KB per port) is only allocated when tester mode is on.
  */
 #ifndef DMX_TESTER_H
 #define DMX_TESTER_H
@@ -79,6 +82,20 @@ esp_err_t dmx_tester_get_stats(uint8_t port, dmx_tester_stats_t *out);
  */
 esp_err_t dmx_tester_get_channels(uint8_t port, uint8_t min[512], uint8_t max[512],
                                   uint32_t changes[512], uint8_t changing[64]);
+
+// ---- Pass-through ----------------------------------------------------------
+
+typedef struct {
+    uint32_t in;           /**< frames handed over by the source port */
+    uint32_t out;          /**< frames taken by the output */
+    uint32_t replaced;     /**< frames a newer one replaced before the output took them */
+} dmx_tester_thru_stats_t;
+
+/** The source port of pass-through port @p port received this frame (@p slots of it) */
+void dmx_tester_thru_put(uint8_t port, const uint8_t data[512], uint16_t slots);
+/** The frame waiting for pass-through port @p port, once; false if none came since */
+bool dmx_tester_thru_take(uint8_t port, uint8_t data[512], uint16_t *slots);
+esp_err_t dmx_tester_get_thru_stats(uint8_t port, dmx_tester_thru_stats_t *out);
 
 #ifdef __cplusplus
 }

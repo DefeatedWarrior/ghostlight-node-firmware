@@ -74,6 +74,7 @@ typedef struct {
     uint32_t (*identify_left)(void);       /**< seconds of identify left */
     const char *(*safe_mode)(void);        /**< why the DMX ports are off, NULL = normal */
     void (*leave_safe_mode)(void);         /**< start the DMX ports after all */
+    int (*bias_state)(int port);           /**< line bias switch: 1 on, 0 off, -1 none */
 } web_server_hooks_t;
 
 /** @p hooks must stay valid (static) */
