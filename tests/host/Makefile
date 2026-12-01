@@ -51,7 +51,7 @@ CFLAGS_D := -std=gnu11 -g -O1 -Wall -Wno-unknown-pragmas $(SAN) -fno-sanitize=al
 # test_dmx_rdm runs the whole driver, so it has a fuller FreeRTOS, UART and timer.
 # Filling locals with junk shows what would leak on to the wire.
 AUTO_INIT := $(shell $(CC) -ftrivial-auto-var-init=pattern -E -x c /dev/null >/dev/null 2>&1 && echo -ftrivial-auto-var-init=pattern)
-RDM_SRC  := $(addprefix $(DMX_SRC)/dmx/,driver.c io.c service.c parameter.c device.c) \
+RDM_SRC  := $(addprefix $(DMX_SRC)/dmx/,driver.c io.c service.c parameter.c device.c tap.c) \
             $(DMX_SRC)/rdm/driver.c $(DMX_SRC)/rdm/responder.c \
             $(wildcard $(DMX_SRC)/rdm/responder/*.c $(DMX_SRC)/rdm/controller/*.c)
 CFLAGS_R := -std=gnu11 -g -O1 -Wall -Wno-unknown-pragmas $(SAN) -fno-sanitize=alignment $(AUTO_INIT) \
@@ -70,7 +70,7 @@ BRIDGE_C := $(COMP)/rdm_bridge/rdm_bridge.c
 CFLAGS_B := $(CFLAGS_H) -Istubs_bridge -I$(COMP)/rdm_bridge -I$(COMP)/rdm_bridge/include \
             -I$(COMP)/artnet_receiver/include
 
-TESTS    := test_artnet test_sacn test_merge test_config test_rules test_srcmon test_dns test_eth_watch test_fwtag test_webstream test_dmx_rx test_dmx_rdm test_dmx_handler test_rdm_bridge
+TESTS    := test_artnet test_sacn test_merge test_config test_config_rev1 test_rules test_srcmon test_dns test_eth_watch test_fwtag test_webstream test_dmx_rx test_dmx_rdm test_dmx_handler test_rdm_bridge
 FUZZERS  := fuzz_artnet fuzz_sacn fuzz_config
 HDRS     := $(wildcard stubs/*.h stubs/*/*.h) fakes.h test.h packets.h
 
@@ -91,6 +91,10 @@ $(BUILD)/test_merge: test_merge.c $(MERGE_C) $(FAKES) $(HDRS) | $(BUILD)
 $(BUILD)/test_config: test_config.c $(CONFIG_C) $(CJSON) $(FAKES) $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS_T) -o $@ test_config.c $(CONFIG_C) $(CJSON) $(FAKES)
 
+# The same tests on a board with line bias switches (Ghostlight rev1)
+$(BUILD)/test_config_rev1: test_config.c $(CONFIG_C) $(CJSON) $(FAKES) $(HDRS) | $(BUILD)
+	$(CC) $(CFLAGS_T) -DHOST_BOARD_GHOSTLIGHT_REV1 -o $@ test_config.c $(CONFIG_C) $(CJSON) $(FAKES)
+
 $(BUILD)/test_rules: test_rules.c $(RULES_C) $(CONFIG_C) $(CJSON) $(FAKES) $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS_T) -o $@ test_rules.c $(RULES_C) $(CONFIG_C) $(CJSON) $(FAKES)
 
@@ -106,8 +110,8 @@ $(BUILD)/test_eth_watch: test_eth_watch.c $(ETHW_C) $(COMP)/network_manager/eth_
 $(BUILD)/test_fwtag: test_fwtag.c $(FWTAG_C) $(COMP)/web_server/fw_tag.h test.h | $(BUILD)
 	$(CC) $(CFLAGS_T) -o $@ test_fwtag.c $(FWTAG_C)
 
-$(BUILD)/test_dmx_rx: test_dmx_rx.c $(DMX_SRC)/dmx/hal/uart.c $(DMX_SRC)/dmx/io.c $(DMX_SRC)/dmx/include/service.h $(wildcard stubs_dmx/*.h stubs_dmx/*/*.h) test.h | $(BUILD)
-	$(CC) $(CFLAGS_D) -o $@ test_dmx_rx.c $(DMX_SRC)/dmx/io.c
+$(BUILD)/test_dmx_rx: test_dmx_rx.c $(DMX_SRC)/dmx/hal/uart.c $(DMX_SRC)/dmx/io.c $(DMX_SRC)/dmx/tap.c $(DMX_SRC)/dmx/include/service.h $(DMX_SRC)/dmx/include/tap.h $(wildcard stubs_dmx/*.h stubs_dmx/*/*.h) test.h | $(BUILD)
+	$(CC) $(CFLAGS_D) -o $@ test_dmx_rx.c $(DMX_SRC)/dmx/io.c $(DMX_SRC)/dmx/tap.c
 
 $(BUILD)/test_webstream: test_webstream.c $(STREAM_C) $(COMP)/web_server/web_stream.h $(CJSON) $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS_T) -I$(COMP)/web_server -o $@ test_webstream.c $(STREAM_C) $(CJSON)

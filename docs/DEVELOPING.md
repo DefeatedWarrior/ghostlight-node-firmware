@@ -424,6 +424,33 @@ brightness (`app_apply_led_brightness()`). The web UI shows the slider
 port LEDs). It saves `{"node_info":{"led_brightness":N}}` on its own as soon
 as it's let go (arrow keys: 300 ms after the last press).
 
+## Line bias
+
+`portN.bias` (`"auto"` default on a port with a switch, `"on"`, `"off"`;
+`port_config_t.bias`)
+drives the board's RS-485 bias switch, `BOARD_DMX_BIAS_GPIO` (Ghostlight
+rev1: GPIO1 / GPIO2 to a 2N7002 gate with a 100k pull-down; active high).
+`auto` follows what the port is actually doing: `main/app_bias.c` gets a
+notice from the DMX handler when a port starts (in its mode) and just before
+it stops (`dmx_handler_register_state_callback()`), and `config_bias_wanted()`
+says on for DMX output and RDM controller, off for DMX input, RDM responder
+and a port that isn't running. So the cable loopback test, which runs the
+ports its own way, a tester job and a port that failed to start all get the
+right bias. This is what firmware up to 1.2.3 did on its own, in the DMX
+handler, which no longer touches the pins. `app_bias.c` drives the pins low
+first thing in `app_main()` and from a shutdown handler before every software
+restart. A reset, crash or the bootloader leave the pin an input, held low by
+the pull-down. `app_apply_config()` passes each port's setting on, without
+touching the DMX driver. Safe mode never biases. Never `gpio_reset_pin()` a bias pin: it turns on the
+internal pull-up, which closes the switch through the 100k divider. A port
+without a switch keeps `"off"` (`config_sanitize()`), and the web UI shows the
+control only for `bias_ports` from `/api/system/info`. `/api/ports/status`
+reports `bias` (the setting) and `bias_on` (the pin). Since E1.20 has the RDM
+controller bias the line, the port form warns about `off` on a port that runs
+RDM as controller and about `on` on an RDM responder. Termination is a jumper
+on the board and not in firmware. The host tests run the config tests a
+second time as `test_config_rev1`, a board with switches.
+
 ## Memory and task stacks
 
 `GET /api/diag/health` (System page, Memory card):
@@ -672,6 +699,76 @@ handler runs with. `dmx_tester` holds the levels sent ports output and the
 statistics of receive ports (frame intervals and jitter, histogram, signal
 losses, per-channel min / max / change counts and the "changing now" mask);
 it allocates its buffers only in tester mode. The API is in `web_tester.c`.
+
+### Sniffer and pass-through
+
+Two more tester jobs. `sniff` runs the port as a DMX input (line bias off
+on auto, nothing ever sent) with a packet log on top of what `receive`
+shows. `thru` (boards with two ports or more) runs it as an output that
+re-sends another port's DMX.
+
+**The packet log** is in the DMX driver (`esp_dmx/src/dmx/tap.c`,
+`dmx/include/tap.h`). While it is on, the receive interrupt writes one
+record per packet into a ring that the DMX handler allocates while the port
+runs as a sniffer: `DMX_PACKET_LOG_SIZE`, 6 KB of internal RAM. A record is
+a 32-byte header (`dmx_tap_record_t`: lengths, flags, four times) and the
+packet's first bytes: all of an RDM or discovery packet (up to 300), 33 of
+a level frame, 64 of any other start code. Whole level frames are only
+counted (`skipped` in the next record, `levels_seen`) unless the page asks
+for them too (`POST /api/tester/log {"port":2,"levels":true}`); frames cut
+short or damaged are always logged. So 6 KB holds about 100 typical RDM
+packets (a GET is 26 bytes, 58 with its header) or 18 of the largest.
+
+A packet is written when it ends: at the next break, or, on a line that has
+gone quiet for 50 ms (`DMX_TAP_QUIET_US`), at the next read. The ring is
+overwritten oldest first, and reading takes nothing out: every record has a
+number and a reader asks for those after the last one it had. Any number of
+browsers can follow one log, and one that falls behind can see how many it
+missed (`first`).
+
+Times are microseconds since boot (the low 32 bits), taken in the interrupt.
+The driver has one interrupt per byte, so each one is about a byte time
+(44 µs) after the event, and the page says ±50 µs. A break arrives as a
+null byte with a framing error, and the error can be flagged in an interrupt
+before the break's own: `dmx_tap_close()` drops an error on the byte that
+turned out to be the break. A discovery reply has no break, so on a
+listening port its bytes land after the request the driver already had
+(`done_len`). `t_tail` is when the first of them came.
+
+`GET /api/tester/log?port=N&from=S` (streamed with `web_stream.h`, up to
+400 records per response, from a 1.5 KB buffer on the heap):
+
+```json
+{"port":2,"on":true,"epoch":1,"levels":false,"first":1,"last":212,"levels_seen":3104,"now":6815532,
+ "recs":[[212,26,26,0,0,4,6814100,6815240,6815240,6815240,"cc0118..."]],"next":213}
+```
+
+Each record is `[seq, len, done_len, flags, err_at, skipped, t_break,
+t_done, t_tail, t_last, "hex of the bytes kept"]`. `epoch` changes when the
+log starts again (the port restarted), and the page then starts over. The
+page (`sn*` in `main.js`) decodes RDM (command class, PID names, response
+type, NACK reason) and pairs each reply with the request before it. A reply's
+turnaround is the time from the request's last byte to the reply's break (or,
+for a discovery reply, to its first byte), less a byte time. One outside
+176 µs to 2 ms is marked (E1.20's responder window). A discovery reply that
+fails its checksum is shown as a collision. A gap after level frames that
+weren't logged is left blank, since the time is not the gap to the frame
+before.
+
+**Pass-through.** `config_tester_thru_source()` picks the port to re-send:
+the first other port whose job is `receive` or `sniff` (none: the port
+sends nothing and the log says so). `app_on_dmx_input()` hands each level
+frame of that port to `feed_thru()`. It copies the frame into the
+`dmx_tester` pass-through buffer (`dmx_tester_thru_put()`) and has the
+output send its next frame now (`dmx_handler_trigger_output()`). The
+output's frame source returns a frame only when a new one is waiting
+(`dmx_tester_thru_take()`), so each frame goes out once, about one frame
+after it came in. The slot count follows the incoming frames (24 to 512,
+through `dmx_handler_set_output_timing()`). Break and MAB are the port's
+own, set in the Output timing card. A frame that comes in before the last
+one went out replaces it ("Dropped for a newer one"). Only level frames are
+passed on, so an RDM controller on the input side can't reach fixtures on
+the output side.
 
 ## Adding a board
 

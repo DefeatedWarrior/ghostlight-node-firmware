@@ -30,6 +30,12 @@ typedef struct {
     SemaphoreHandle_t lock;
     uint8_t out[512];              /* send: levels */
 
+    /* pass-through: the frame waiting to go out */
+    uint8_t thru[512];
+    uint16_t thru_slots;
+    bool thru_fresh;
+    uint32_t thru_in, thru_out, thru_replaced;
+
     /* receive */
     uint8_t last[512];
     uint8_t min[512];
@@ -79,6 +85,7 @@ static void reset_rx(tport_t *t)
     t->n_intervals = 0;
     t->min_us = 0;
     t->max_us = 0;
+    t->thru_in = t->thru_out = t->thru_replaced = 0;
 }
 
 esp_err_t dmx_tester_init(bool enabled)
@@ -214,6 +221,52 @@ esp_err_t dmx_tester_reset(uint8_t port)
     if (!t) return s_enabled ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
     xSemaphoreTake(t->lock, portMAX_DELAY);
     reset_rx(t);
+    xSemaphoreGive(t->lock);
+    return ESP_OK;
+}
+
+// ============================================================================
+// Pass-through
+// ============================================================================
+
+void dmx_tester_thru_put(uint8_t port, const uint8_t data[512], uint16_t slots)
+{
+    tport_t *t = get(port);
+    if (!t) return;
+    xSemaphoreTake(t->lock, portMAX_DELAY);
+    memcpy(t->thru, data, 512);
+    t->thru_slots = slots;
+    if (t->thru_fresh) t->thru_replaced++;
+    t->thru_fresh = true;
+    t->thru_in++;
+    xSemaphoreGive(t->lock);
+}
+
+bool dmx_tester_thru_take(uint8_t port, uint8_t data[512], uint16_t *slots)
+{
+    tport_t *t = get(port);
+    if (!t) return false;
+    xSemaphoreTake(t->lock, portMAX_DELAY);
+    bool fresh = t->thru_fresh;
+    if (fresh) {
+        memcpy(data, t->thru, 512);
+        if (slots) *slots = t->thru_slots;
+        t->thru_fresh = false;
+        t->thru_out++;
+    }
+    xSemaphoreGive(t->lock);
+    return fresh;
+}
+
+esp_err_t dmx_tester_get_thru_stats(uint8_t port, dmx_tester_thru_stats_t *out)
+{
+    tport_t *t = get(port);
+    if (!out) return ESP_ERR_INVALID_ARG;
+    if (!t) return s_enabled ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(t->lock, portMAX_DELAY);
+    out->in = t->thru_in;
+    out->out = t->thru_out;
+    out->replaced = t->thru_replaced;
     xSemaphoreGive(t->lock);
     return ESP_OK;
 }

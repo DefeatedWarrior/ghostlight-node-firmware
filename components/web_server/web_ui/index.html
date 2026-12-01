@@ -81,6 +81,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 small, .help { color: var(--text-3); font-size: 12.5px; }
 .help { display: block; margin-top: 4px; }
 .help.bad { color: var(--bad); }
+.help.warn-text { color: var(--warn); }
 svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ===== Shell ========================================================= */
@@ -240,6 +241,8 @@ svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .seg button[data-role="send"].active { color: var(--lv-out); }
 .seg button[data-role="receive"].active { color: var(--lv-in); }
 .seg button[data-role="rdm"].active { color: var(--info); }
+.seg button[data-role="sniff"].active { color: var(--lv-in); }
+.seg button[data-role="thru"].active { color: var(--lv-out); }
 
 /* ===== Forms ========================================================= */
 .field { display: block; margin-bottom: 14px; min-width: 0; }
@@ -281,6 +284,10 @@ input[type=range] { accent-color: var(--accent); width: 100%; }
 
 /* ===== Tables ======================================================== */
 .table-wrap { overflow-x: auto; margin: 0 -4px; }
+/* Tester sniffer: packet log */
+.snlog td { white-space: nowrap; font-variant-numeric: tabular-nums; vertical-align: top; }
+.snlog td.det { white-space: normal; min-width: 220px; }
+.snlog td.det .chip { white-space: normal; display: inline-block; margin-top: 3px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th { text-align: left; font-weight: 600; color: var(--text-3); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 td { padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }

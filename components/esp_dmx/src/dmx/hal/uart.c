@@ -109,6 +109,28 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
       }
       dmx_uart_clear_interrupt(dmx_num, DMX_INTR_RX_ALL);
 
+      /* WIFIDMX: packet log (tap.h). A break arrives as a null byte with a
+      framing error, flagged with the break or before it: neither is part of
+      the packet. A byte with a framing error doesn't count as the packet's
+      last one (the next good byte does). */
+      if (driver->tap.ring != NULL) {
+        const bool brk = intr_flags & DMX_INTR_RX_BREAK;
+        const bool bad = intr_flags & (DMX_INTR_RX_BREAK | DMX_INTR_RX_FRAMING_ERR);
+        taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+        dmx_tap_bytes(&driver->tap, bad ? dmx_head - 1 : dmx_head, (uint32_t)now);
+        if (intr_flags & DMX_INTR_RX_FIFO_OVERFLOW) {
+          dmx_tap_flag(&driver->tap, DMX_TAP_F_OVERFLOW, 0);
+        }
+        if ((intr_flags & DMX_INTR_RX_FRAMING_ERR) && !brk) {
+          dmx_tap_flag(&driver->tap, DMX_TAP_F_FRAMING, dmx_head);
+        }
+        if (brk && driver->dmx.status != DMX_STATUS_SENDING) {
+          dmx_tap_close(&driver->tap, driver->dmx.data, dmx_head - 1, 0);
+          dmx_tap_begin(&driver->tap, (uint32_t)now);
+        }
+        taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      }
+
       // Handle DMX break condition
       if (intr_flags & DMX_INTR_RX_BREAK) {
         // Handle possible condition where expected packet size is too large
@@ -333,6 +355,7 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
       dmx_timer_stop(dmx_num);
       driver->dmx.progress = DMX_PROGRESS_COMPLETE;
       driver->dmx.status = DMX_STATUS_IDLE;  // Could still be receiving data
+      dmx_tap_done(&driver->tap, dmx_head, (uint32_t)now);  // WIFIDMX: tap.h
       if (err == DMX_ERR_IMPROPER_SLOT && !driver->is_controller) {
         driver->dmx.rx_err_head = dmx_head;  // WIFIDMX: see service.h
       }

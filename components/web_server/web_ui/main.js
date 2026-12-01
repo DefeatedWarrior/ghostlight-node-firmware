@@ -143,6 +143,8 @@ const ROLES = {
     send: { label: 'Send', chip: 'out', help: 'Outputs DMX. Set levels with the faders, run test patterns and change the output timing.' },
     receive: { label: 'Receive', chip: 'in', help: 'Listens to a DMX line: live levels, refresh rate, slots, break / MAB, line errors, frame jitter, flicker and signal loss.' },
     rdm: { label: 'RDM', chip: 'info', help: 'RDM controller: finds fixtures, sets their DMX address and makes them identify. It also outputs the levels set here.' },
+    sniff: { label: 'Sniffer', chip: 'in', help: 'Listens to a line without ever driving it (no bias, no replies): everything Receive shows, plus a log of every packet with its timing: RDM requests and replies, discovery, other start codes, frames cut short or damaged.' },
+    thru: { label: 'Pass-through', chip: 'out', help: 'Re-sends, frame by frame, the DMX the other port receives (as Receive or Sniffer), one frame later. Only level frames go through: RDM and other start codes stay on the other side.' },
 };
 const TIMING_PRESETS = [
     { name: 'Standard', rate_hz: 44, break_us: 176, mab_us: 12, slots: 512, help: '44 Hz, 176 / 12 µs, 512 slots' },
@@ -150,6 +152,117 @@ const TIMING_PRESETS = [
     { name: 'Slow and long', rate_hz: 20, break_us: 400, mab_us: 100, slots: 512, help: 'for old or fussy fixtures' },
     { name: 'Short frames', rate_hz: 44, break_us: 176, mab_us: 12, slots: 24, help: '24 slots' },
 ];
+
+// ============================================================================
+// DMX sniffer: the packet log (GET /api/tester/log) and RDM (E1.20) decoding
+// ============================================================================
+
+const RDM_CC = { 0x10: 'DISC', 0x11: 'DISC reply', 0x20: 'GET', 0x21: 'GET reply', 0x30: 'SET', 0x31: 'SET reply' };
+const RDM_RESP = ['ACK', 'ACK_TIMER', 'NACK', 'ACK_OVERFLOW'];
+const RDM_NACK = ['UNKNOWN_PID', 'FORMAT_ERROR', 'HARDWARE_FAULT', 'PROXY_REJECT', 'WRITE_PROTECT',
+    'UNSUPPORTED_COMMAND_CLASS', 'DATA_OUT_OF_RANGE', 'BUFFER_FULL', 'PACKET_SIZE_UNSUPPORTED',
+    'SUB_DEVICE_OUT_OF_RANGE', 'PROXY_BUFFER_FULL'];
+const RDM_PIDS = {
+    0x0001: 'DISC_UNIQUE_BRANCH', 0x0002: 'DISC_MUTE', 0x0003: 'DISC_UN_MUTE',
+    0x0010: 'PROXIED_DEVICES', 0x0011: 'PROXIED_DEVICE_COUNT', 0x0015: 'COMMS_STATUS',
+    0x0020: 'QUEUED_MESSAGE', 0x0030: 'STATUS_MESSAGES', 0x0031: 'STATUS_ID_DESCRIPTION',
+    0x0032: 'CLEAR_STATUS_ID', 0x0033: 'SUB_DEVICE_STATUS_REPORT_THRESHOLD',
+    0x0050: 'SUPPORTED_PARAMETERS', 0x0051: 'PARAMETER_DESCRIPTION', 0x0060: 'DEVICE_INFO',
+    0x0070: 'PRODUCT_DETAIL_ID_LIST', 0x0080: 'DEVICE_MODEL_DESCRIPTION', 0x0081: 'MANUFACTURER_LABEL',
+    0x0082: 'DEVICE_LABEL', 0x0090: 'FACTORY_DEFAULTS', 0x00A0: 'LANGUAGE_CAPABILITIES', 0x00B0: 'LANGUAGE',
+    0x00C0: 'SOFTWARE_VERSION_LABEL', 0x00C1: 'BOOT_SOFTWARE_VERSION_ID', 0x00C2: 'BOOT_SOFTWARE_VERSION_LABEL',
+    0x00E0: 'DMX_PERSONALITY', 0x00E1: 'DMX_PERSONALITY_DESCRIPTION', 0x00F0: 'DMX_START_ADDRESS',
+    0x0120: 'SLOT_INFO', 0x0121: 'SLOT_DESCRIPTION', 0x0122: 'DEFAULT_SLOT_VALUE',
+    0x0200: 'SENSOR_DEFINITION', 0x0201: 'SENSOR_VALUE', 0x0202: 'RECORD_SENSORS',
+    0x0400: 'DEVICE_HOURS', 0x0401: 'LAMP_HOURS', 0x0402: 'LAMP_STRIKES', 0x0403: 'LAMP_STATE',
+    0x0404: 'LAMP_ON_MODE', 0x0405: 'DEVICE_POWER_CYCLES', 0x0500: 'DISPLAY_INVERT', 0x0501: 'DISPLAY_LEVEL',
+    0x0600: 'PAN_INVERT', 0x0601: 'TILT_INVERT', 0x0602: 'PAN_TILT_SWAP', 0x0603: 'REAL_TIME_CLOCK',
+    0x1000: 'IDENTIFY_DEVICE', 0x1001: 'RESET_DEVICE', 0x1010: 'POWER_STATE', 0x1020: 'PERFORM_SELFTEST',
+    0x1021: 'SELF_TEST_DESCRIPTION', 0x1030: 'CAPTURE_PRESET', 0x1031: 'PRESET_PLAYBACK',
+};
+const START_CODES = { 0x00: 'DMX', 0x17: 'Text', 0x55: 'Test', 0x91: 'Manufacturer', 0xCC: 'RDM', 0xCF: 'SIP' };
+const SN_BYTE_US = 44;            // one slot on the wire: the node sees each event about this late
+const SN_TURN_MIN_US = 176;       // E1.20: a responder answers no sooner ...
+const SN_TURN_MAX_US = 2000;      // ... and no later than this after the request
+const SN_ROWS_MAX = 3000;         // rows the page keeps (and exports)
+const SN_SHOW = 250;              // rows in the table
+const SN_FLAG_FRAMING = 1, SN_FLAG_OVERFLOW = 2, SN_FLAG_QUIET = 4;
+
+function snBytes(hex) {
+    const b = new Uint8Array(hex.length >> 1);
+    for (let i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(2 * i, 2), 16);
+    return b;
+}
+function snHex(b, from = 0, to = b.length) {
+    let s = '';
+    for (let i = from; i < to && i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
+    return s;
+}
+function snUid(b, at = 0) {
+    const h = snHex(b, at, at + 6).toUpperCase();
+    return `${h.slice(0, 4)}:${h.slice(4)}`;
+}
+function snUs(us) {
+    if (us === null || us === undefined) return '';
+    return us >= 10000 ? `${(us / 1000).toFixed(1)} ms` : us >= 1000 ? `${(us / 1000).toFixed(2)} ms` : `${Math.round(us)} µs`;
+}
+function snText(b) {
+    let s = '';
+    for (const c of b) { if (c === 0) break; s += c >= 32 && c < 127 ? String.fromCharCode(c) : '·'; }
+    return s;
+}
+
+/** An RDM packet (start code first), or null if it isn't one */
+function rdmDecode(b) {
+    if (b.length < 26 || b[0] !== 0xCC || b[1] !== 0x01) return null;
+    const ml = b[2];
+    if (ml < 24 || b.length < ml + 2) return null;
+    let sum = 0;
+    for (let i = 0; i < ml; i++) sum += b[i];
+    const pdl = b[23];
+    const r = {
+        dest: snUid(b, 3), src: snUid(b, 9), tn: b[15], port: b[16], msgs: b[17],
+        sub: (b[18] << 8) | b[19], cc: b[20], pid: (b[21] << 8) | b[22], pdl,
+        pd: b.subarray(24, 24 + Math.max(0, Math.min(pdl, ml - 24))),
+        sumOk: ((b[ml] << 8) | b[ml + 1]) === (sum & 0xFFFF),
+        lenOk: pdl === ml - 24,
+        bcast: b[5] === 0xFF && b[6] === 0xFF && b[7] === 0xFF && b[8] === 0xFF,
+    };
+    r.request = (r.cc & 1) === 0;
+    r.pidName = RDM_PIDS[r.pid] || '0x' + r.pid.toString(16).toUpperCase().padStart(4, '0');
+    return r;
+}
+
+/** A discovery (DISC_UNIQUE_BRANCH) reply: preamble, 0xAA, the UID twice-coded, checksum */
+function dubDecode(b) {
+    let i = 0;
+    while (i < 7 && i < b.length && b[i] === 0xFE) i++;
+    if (b[i] !== 0xAA || b.length < i + 17) return null;
+    const e = b.subarray(i + 1, i + 17);
+    const u = new Uint8Array(6);
+    let sum = 0;
+    for (let k = 0; k < 6; k++) u[k] = e[2 * k] & e[2 * k + 1];
+    for (let k = 0; k < 12; k++) sum += e[k];
+    const cs = ((e[12] & e[13]) << 8) | (e[14] & e[15]);
+    return { uid: snUid(u), ok: cs === (sum & 0xFFFF) };
+}
+
+/** What the parameter data says, for the PIDs worth reading at a glance */
+function rdmPdText(r) {
+    const d = r.pd, n = d.length, u16 = i => (d[i] << 8) | d[i + 1];
+    if (!r.request && r.port === 2 && n >= 2) return `reason ${RDM_NACK[u16(0)] || u16(0)}`;
+    if (!r.request && r.port === 1 && n >= 2) return `try again in ${(u16(0) / 10).toFixed(1)} s`;
+    switch (r.pid) {
+    case 0x0001: return n >= 12 ? `${snUid(d, 0)} – ${snUid(d, 6)}` : '';
+    case 0x0002: case 0x0003: return !r.request && n >= 2 ? `control 0x${u16(0).toString(16).padStart(4, '0')}` : '';
+    case 0x00F0: return n >= 2 ? `address ${u16(0)}` : '';
+    case 0x1000: return n >= 1 ? (d[0] ? 'on' : 'off') : '';
+    case 0x00E0: return n >= 2 && !r.request ? `${d[0]} of ${d[1]}` : n >= 1 ? `personality ${d[0]}` : '';
+    case 0x0060: return n >= 19 ? `model 0x${u16(2).toString(16).padStart(4, '0')} · footprint ${u16(10)} · personality ${d[12]}/${d[13]} · address ${u16(14)}` : '';
+    case 0x0080: case 0x0081: case 0x0082: case 0x00C0: case 0x00C2: return n ? `"${snText(d)}"` : '';
+    default: return n ? snHex(d, 0, 16) + (n > 16 ? '…' : '') : '';
+    }
+}
 
 // ============================================================================
 // DMX level grid: 512 cells, only changed cells are touched
@@ -603,7 +716,7 @@ const app = {
             ethernet: dflt('ethernet', true), sacn: dflt('sacn', true), rdm: dflt('rdm', true),
             scenes: dflt('scenes', true), dmx_tools: dflt('dmx_tools', true), web_log: dflt('web_log', true),
             mdns: dflt('mdns', true), tester: dflt('tester', false),
-            leds: dflt('leds', true),
+            leds: dflt('leds', true), bias: dflt('bias', false),
         };
         this.nports = Math.min(4, Math.max(1, parseInt(info.ports) || 2));
         this.tester = !!(info.tester && info.tester.enabled);
@@ -945,9 +1058,12 @@ const app = {
             const badge = $('tsBadge' + port);
             if (badge) {
                 let text, cls = '';
-                if (role === 'receive') {
+                if (role === 'receive' || role === 'sniff') {
                     text = live ? (on ? `Receiving · ${n} on` : 'Receiving · all at zero') : 'No signal · last levels';
                     cls = live ? 'in' : 'bad';
+                } else if (role === 'thru') {
+                    text = live ? (on ? `Passing through · ${n} on` : 'Passing through · all at zero') : 'Nothing to pass on';
+                    cls = live ? 'out' : '';
                 } else if (role === 'off') {
                     text = 'Off';
                 } else {
@@ -1064,6 +1180,15 @@ const app = {
             rdm = 'Off';
         }
         setText('ovpRdm' + n, rdm);
+
+        /* the Ports page: what the bias switch does right now */
+        const pf = $('portForm' + n);
+        const bn = pf ? pf.querySelector('[data-bias-now]') : null;
+        if (bn) {
+            const known = typeof p.bias_on === 'boolean';
+            bn.hidden = !known;
+            if (known) { bn.className = 'chip ' + (p.bias_on ? 'ok' : ''); bn.textContent = p.bias_on ? 'on now' : 'off now'; }
+        }
 
         const tag = $('ovpTag' + n);
         if (tag) {
@@ -1487,8 +1612,16 @@ const app = {
             <div class="card">
                 <div class="card-head"><h2>Port ${n}</h2></div>
                 <form id="portForm${n}" onsubmit="return app.savePort(event, ${n})">
+                    ${this.portHasBias(n) ? '<div class="fields two">' : ''}
                     <div class="field"><label>Mode</label><select name="mode" onchange="app.portModeChanged(this.form)">${opts(modes, 1)}</select>
                         <small class="help" data-mode-help></small></div>
+                    ${this.portHasBias(n) ? `<div class="field"><label>Line bias <span class="chip" data-bias-now style="margin-left:6px" hidden></span></label>
+                        <select name="bias" onchange="app.biasChanged(this.form)">
+                            <option value="auto">Auto</option>
+                            <option value="on">On</option>
+                            <option value="off">Off</option></select>
+                        <small class="help" data-bias-help></small></div>
+                    </div>` : ''}
                     <div class="fields two">
                         <div class="field"><label>Art-Net Port-Address</label>
                             <input type="number" name="universe" min="0" max="32767" value="${n - 1}" oninput="app.showNetSubUni(this)">
@@ -1509,7 +1642,7 @@ const app = {
                         ${this.nports > 1 ? `<div class="field"><label>DMX from another port</label>
                             <select name="local" onchange="app.localChanged(this.form)">${this.localOptions(n)}</select>
                             <small class="help" data-local-help></small></div>` : ''}
-                        ${this.has('rdm') ? `<div data-rdm-opt><label class="check"><input type="checkbox" name="rdm_enabled">
+                        ${this.has('rdm') ? `<div data-rdm-opt><label class="check"><input type="checkbox" name="rdm_enabled" onchange="app.biasChanged(this.form)">
                             <span><strong>RDM on this output</strong><small>Find and address fixtures, and answer RDM over Art-Net. RDM controller mode always has it.</small></span></label></div>` : ''}
                         <div class="fields two section">
                             <div class="field"><label>When every source is lost</label><select name="loss_behavior">
@@ -1570,6 +1703,30 @@ const app = {
                 sel.addEventListener('change', () => { sel.dataset.want = sel.value; }));
             this.portModeChanged(f);
         });
+    },
+
+    /** The board has a line bias switch on port @p n */
+    portHasBias(n) {
+        return this.has('bias') && Array.isArray(this.info && this.info.bias_ports) && this.info.bias_ports.includes(n);
+    },
+
+    biasChanged(f) {
+        const sel = f.elements.bias;
+        if (!sel) return;
+        const m = parseInt(f.elements.mode.value);
+        const sends = m === 1 || m === 3;
+        const rdmCtl = m === 3 || (m === 1 && !!(f.elements.rdm_enabled && f.elements.rdm_enabled.checked));
+        const help = f.querySelector('[data-bias-help]');
+        /* E1.20: the RDM controller biases the line, so replies arrive on a
+         * defined idle level; a responder leaves it to the controller */
+        const warn = sel.value === 'off' && rdmCtl ? 'RDM needs the controller to bias the line: with bias off, RDM replies can come back garbled. Use Auto or On.'
+            : sel.value === 'on' && m === 4 ? 'An RDM responder should leave the bias to the controller. Use Auto or Off.' : '';
+        help.classList.toggle('warn-text', !!warn);
+        setText(help, warn || {
+            off: 'No bias from this port: right when another device on the line biases it, as the one that sends normally does.',
+            on: 'Biases the line whatever the port does. A line wants it from one device only.',
+            auto: `Follows the port: on while it runs as DMX output or RDM controller, off while it listens or is stopped. With this mode: ${sends ? 'on' : 'off'}.`,
+        }[sel.value] || '');
     },
 
     // DMX from another port's input: merged with the network, or on its own (splitter)
@@ -1663,6 +1820,10 @@ const app = {
             if (f.elements.send_to.selectedIndex < 0) f.elements.send_to.value = 'all';
             f.elements.send_list.value = (pc.send_list || []).join(', ');
         }
+        if (f.elements.bias) {
+            f.elements.bias.value = pc.bias || 'auto';
+            if (f.elements.bias.selectedIndex < 0) f.elements.bias.value = 'auto';
+        }
         this.showNetSubUni(f.elements.universe);
         this.portModeChanged(f);
     },
@@ -1749,6 +1910,7 @@ const app = {
         setText(f.querySelector('[data-mode-help]'), help);
         const ph = f.querySelector('[data-proto-help]');
         if (ph) setText(ph, this.isInput(m) ? 'What the input sends on the network.' : m === 0 ? '' : 'Which network data the output listens to.');
+        this.biasChanged(f);
         /* a port's mode decides whether the others can take its DMX */
         for (const k of this.portList()) {
             const g = $('portForm' + k);
@@ -1785,6 +1947,7 @@ const app = {
         if (g('failsafe_scene')) pc.failsafe_scene = clampInt(g('failsafe_scene').value, 0, 255, 0);
         if (g('loss_behavior')) pc.loss_behavior = clampInt(g('loss_behavior').value, -1, 4, -1);
         if (g('delta_output')) pc.delta_output = g('delta_output').value === '1';
+        if (g('bias')) pc.bias = g('bias').value;
         const local = this.readLocal(f);
         if (local) Object.assign(pc, local);
         if (g('send_to')) {
@@ -2185,7 +2348,7 @@ const app = {
     },
 
     buildTester() {
-        const roles = ['off', 'send', 'receive'].concat(this.has('rdm') ? ['rdm'] : []);
+        const roles = ['off', 'send', 'receive'].concat(this.has('rdm') ? ['rdm'] : [], ['sniff'], this.nports > 1 ? ['thru'] : []);
         $('tsTabs').innerHTML = this.portList().map(n => `
             <button type="button" class="port-tab" id="tsTab${n}" onclick="app.tsSelect(${n})">
                 <span class="pt-name">Port ${n} <span class="chip" id="tsTabRole${n}">--</span></span>
@@ -2206,19 +2369,40 @@ const app = {
                 </div>
                 <div class="role-help" id="tsRoleHelp${n}"></div>
             </div>
+            <div class="card section" data-roles="sniff">
+                <div class="card-head"><h2>Packet log</h2>
+                    <div class="actions">
+                        <select id="snFilter${n}" aria-label="Rows to show" style="width:auto" onchange="app.snFilter(${n}, this.value)">
+                            <option value="all">Everything</option><option value="rdm">RDM and discovery</option><option value="problems">Problems</option></select>
+                        <button type="button" class="btn sm" id="snPause${n}" onclick="app.snPause(${n})">Pause</button>
+                        <button type="button" class="btn sm" onclick="app.snClear(${n})">Clear</button>
+                        <button type="button" class="btn sm" onclick="app.snCsv(${n})">CSV</button>
+                    </div></div>
+                <p class="help" id="snSum${n}" style="margin:0 0 10px">Waiting for packets…</p>
+                <div class="table-wrap"><table class="snlog">
+                    <thead><tr><th class="num">Time (s)</th><th class="num">Gap</th><th>Packet</th><th>From → to</th><th>Details</th></tr></thead>
+                    <tbody id="snBody${n}"><tr><td colspan="5" class="empty">Nothing logged yet</td></tr></tbody>
+                </table></div>
+                <label class="check section"><input type="checkbox" id="snLevels${n}" onchange="app.snLevels(${n}, this.checked)">
+                    <span><strong>List level frames too</strong><small>Every DMX frame gets a row, about 44 a second. The node only keeps the last two seconds or so of those, so rows go missing while this is paused or the page is elsewhere.
+                        Off, level frames are counted, and only the ones cut short or damaged are listed.</small></span></label>
+                <small class="help">Times come from the node's UART interrupt, about ±50 µs. Gap: from the end of the packet before to this one's break; for a reply, the responder's turnaround (E1.20: 176 µs to 2 ms).
+                    This port never drives the line: RDM replies and discovery come from the fixtures on it.</small>
+            </div>
             <div class="split section" id="tsBody${n}">
                 <div class="stack">
-                    <div class="tiles" data-roles="receive" style="margin:0">
+                    <div class="tiles" data-roles="receive sniff" style="margin:0">
                         ${tile('tsSig' + n, 'Signal')}${tile('tsRate' + n, 'Refresh rate')}${tile('tsSlots' + n, 'Slots')}${tile('tsIv' + n, 'Frame interval')}
                         ${tile('tsBrk' + n, 'Break / MAB')}${tile('tsErr' + n, 'Line errors')}${tile('tsSc' + n, 'Start codes')}${tile('tsFlick' + n, 'Changing now')}
                     </div>
                     <div class="card">
                         <div class="card-head"><h2 id="tsGridTitle${n}">Levels</h2><div class="actions"><span class="chip" id="tsBadge${n}">--</span></div></div>
                         <div id="tsGrid${n}"></div>
-                        <div class="lv-legend" data-roles="receive"><span><i style="background:var(--lv-in)"></i>received</span>
+                        <div class="lv-legend" data-roles="receive sniff"><span><i style="background:var(--lv-in)"></i>received</span>
                             <span><i style="box-shadow:inset 0 0 0 2px var(--warn)"></i>changed in the last second</span></div>
                         <div class="lv-legend" data-roles="send rdm"><span><i style="background:var(--lv-out)"></i>on the wire</span>
                             <span><i style="box-shadow:inset 0 0 0 2px var(--accent)"></i>on the faders below. Click a channel to move them there.</span></div>
+                        <div class="lv-legend" data-roles="thru"><span><i style="background:var(--lv-out)"></i>on the wire: the last frame passed through</span></div>
                     </div>
                     <div class="card" data-roles="send rdm">
                         <div class="card-head"><h2>Faders</h2>
@@ -2240,7 +2424,7 @@ const app = {
                             <tbody id="tsRdmTable${n}"><tr><td colspan="5" class="empty">No devices found yet</td></tr></tbody>
                         </table></div>
                     </div>
-                    <div class="card" data-roles="receive">
+                    <div class="card" data-roles="receive sniff">
                         <div class="card-head"><h2>Flicker watch</h2>
                             <div class="actions"><label class="check" style="margin:0"><input type="checkbox" id="tsHl${n}" onchange="app.tsHighlight(this.checked)"${this.ts.highlight ? ' checked' : ''}><span>Mark in the grid</span></label></div></div>
                         <p class="help" style="margin:0 0 10px">Channels that changed since the statistics were reset, most changes first. A channel the console holds still but that keeps changing is flicker:
@@ -2285,27 +2469,34 @@ const app = {
                         </form>
                         <p class="help section" id="tsTestStat${n}" style="margin-bottom:0">--</p>
                     </div>` : ''}
-                    <div class="card" data-roles="send rdm">
+                    <div class="card" data-roles="thru">
+                        <div class="card-head"><h2>Pass-through</h2></div>
+                        <p class="help" id="thNote${n}" style="margin:0 0 10px">--</p>
+                        <dl class="kv" id="thKv${n}"></dl>
+                        <div class="card-foot"><button type="button" class="btn sm" onclick="app.tsReset(${n})">Reset counters</button>
+                            <small>Each frame goes out once, as soon as it is in: about one frame late. The slot count follows the incoming frames.</small></div>
+                    </div>
+                    <div class="card" data-roles="send rdm thru">
                         <div class="card-head"><h2>Output timing</h2></div>
-                        <div class="presets">${presets.replace(/\bN\b/g, n)}</div>
+                        <div class="presets" data-roles="send rdm">${presets.replace(/\bN\b/g, n)}</div>
                         <form id="tsTiming${n}" onsubmit="return app.tsTiming(event, ${n})" oninput="this.dataset.dirty='1'">
                             <div class="fields">
-                                <div class="field"><label>Refresh (Hz)</label><input type="number" name="rate_hz" min="1" max="44"></div>
+                                <div class="field" data-roles="send rdm"><label>Refresh (Hz)</label><input type="number" name="rate_hz" min="1" max="44"></div>
                                 <div class="field"><label>Break (µs)</label><input type="number" name="break_us" min="92" max="1000"></div>
                                 <div class="field"><label>MAB (µs)</label><input type="number" name="mab_us" min="12" max="1000"></div>
-                                <div class="field"><label>Slots</label><input type="number" name="slots" min="24" max="512"></div>
+                                <div class="field" data-roles="send rdm"><label>Slots</label><input type="number" name="slots" min="24" max="512"></div>
                             </div>
                             <div class="btn-row"><button type="submit" class="btn primary">Apply</button></div>
                         </form>
                         <p class="help section" id="tsTimingNow${n}" style="margin-bottom:0">--</p>
                     </div>
-                    <div class="card" data-roles="receive">
+                    <div class="card" data-roles="receive sniff">
                         <div class="card-head"><h2>Frame timing</h2></div>
                         <dl class="kv" id="tsIvKv${n}"></dl>
                         <h3>Time between frames</h3>
                         <div class="hist" id="tsHist${n}"></div>
                     </div>
-                    <div class="card" data-roles="receive">
+                    <div class="card" data-roles="receive sniff">
                         <div class="card-head"><h2>Line</h2></div>
                         <dl class="kv" id="tsLineKv${n}"></dl>
                         <div class="btn-row section" id="tsLineBtns${n}"></div>
@@ -2324,6 +2515,7 @@ const app = {
             const tf = $('tsTest' + n);
             if (tf) this.testModeChanged(tf);
         }
+        if (!this.snTimer) this.snTimer = setInterval(() => this.snPoll(), 500);
         this.cableNames();
         let tab = 1;
         try { const t = localStorage.getItem('tsTab'); if (t === 'cable' || (parseInt(t) >= 1 && parseInt(t) <= this.nports)) tab = t === 'cable' ? 'cable' : parseInt(t); } catch (_) { /* storage blocked */ }
@@ -2375,18 +2567,25 @@ const app = {
             const a = p.analysis || {};
             if (!p.active && role !== 'off') sub = 'starting…';
             else if (role === 'off') sub = 'switched off';
-            else if (role === 'receive') sub = p.signal ? `${a.refresh_hz ?? '--'} Hz · ${a.slots ?? '--'} slots` : 'no signal';
+            else if (role === 'receive' || role === 'sniff') sub = p.signal ? `${a.refresh_hz ?? '--'} Hz · ${a.slots ?? '--'} slots` : (role === 'sniff' && a.rdm_packets ? 'RDM, no DMX' : 'no signal');
+            else if (role === 'thru') sub = p.thru_from ? `from port ${p.thru_from}` : 'no port receives';
             else if (p.test) sub = `test pattern: ${p.test.mode}`;
             else if (role === 'rdm') sub = p.rdm_discovering ? 'discovering…' : (p.rdm_tod_valid ? plural(p.rdm_devices, 'device') + (p.rdm_list_full ? ' (list full)' : '') : 'sending');
             else sub = p.timing ? `sending ${p.timing.rate_hz} Hz` : 'sending';
             setText('tsTabSub' + n, sub);
             const tab = $('tsTab' + n);
-            tab.style.borderColor = role === 'receive' && p.active && !p.signal ? 'var(--bad)' : '';
+            const listens = role === 'receive' || role === 'sniff';
+            tab.style.borderColor = listens && p.active && !p.signal ? 'var(--bad)' : '';
 
-            if (role === 'receive') this.renderRx(n, p);
-            if (role === 'send' || role === 'rdm') this.renderTx(n, p);
+            if (listens) this.renderRx(n, p);
+            if (role === 'send' || role === 'rdm' || role === 'thru') this.renderTx(n, p);
+            if (role === 'thru') this.renderThru(n, p);
+            if (role === 'sniff') {
+                const cb = $('snLevels' + n);
+                if (cb && document.activeElement !== cb) cb.checked = !!p.log_levels;
+            }
             // Signal-loss alarm
-            const sig = role === 'receive' ? !!p.signal : null;
+            const sig = listens ? !!p.signal : null;
             const prev = this.ts.signal[n];
             if (prev === true && sig === false) {
                 this.toast(`Port ${n}: DMX signal lost`, 'error');
@@ -2405,7 +2604,7 @@ const app = {
         panel.querySelectorAll('[data-roles]').forEach(el => { el.hidden = !el.dataset.roles.split(' ').includes(role); });
         $('tsBody' + n).hidden = role === 'off';
         setText('tsRoleHelp' + n, ROLES[role] ? ROLES[role].help : '');
-        setText('tsGridTitle' + n, role === 'receive' ? 'Levels received' : 'Levels sent');
+        setText('tsGridTitle' + n, role === 'receive' || role === 'sniff' ? 'Levels received' : 'Levels sent');
         const g = this.grids['ts' + n];
         if (g) {
             g.mark('sel', role === 'send' || role === 'rdm' ? this.bankSet(n) : []);
@@ -2503,8 +2702,10 @@ const app = {
 
     renderTx(n, p) {
         const tm = p.timing;
-        setText('tsTimingNow' + n, tm ? `Running: ${tm.rate_hz} Hz · break ${tm.break_us} µs · MAB ${tm.mab_us} µs · ${tm.slots} slots` +
-            (p.role === 'rdm' ? '. RDM keeps break within 176–352 µs and MAB within 12–88 µs.' : '') : '--');
+        setText('tsTimingNow' + n, !tm ? '--' : p.role === 'thru'
+            ? `Running: break ${tm.break_us} µs · MAB ${tm.mab_us} µs · ${tm.slots} slots, as many as the frames coming in. Change break and MAB to see what the fixtures put up with.`
+            : `Running: ${tm.rate_hz} Hz · break ${tm.break_us} µs · MAB ${tm.mab_us} µs · ${tm.slots} slots` +
+              (p.role === 'rdm' ? '. RDM keeps break within 176–352 µs and MAB within 12–88 µs.' : ''));
         const f = $('tsTiming' + n);
         if (f && !f.dataset.dirty && !f.contains(document.activeElement)) {
             f.elements.rate_hz.value = p.rate_hz;
@@ -2526,7 +2727,7 @@ const app = {
     async loadChannels() {
         if (!this.tester || this.page !== 'tester') return;
         const n = this.ts.tab;
-        if (typeof n !== 'number' || this.ts.roles[n] !== 'receive') return;
+        if (typeof n !== 'number' || !['receive', 'sniff'].includes(this.ts.roles[n])) return;
         this.once('channels', async () => {
             const c = await this.api(`/api/tester/channels?port=${n}`, { quiet: true });
             this.renderChannels(n, c);
@@ -2748,6 +2949,300 @@ const app = {
             setTimeout(() => this.loadTester(), 300);
         } catch (_) { /* toast shown */ }
         return false;
+    },
+
+    // ---- Pass-through ------------------------------------------------------
+
+    renderThru(n, p) {
+        const t = p.thru || {};
+        const src = p.thru_from;
+        const note = $('thNote' + n);
+        if (note) {
+            note.classList.toggle('warn-text', !src);
+            setText(note, src ? `Sends port ${src}'s DMX on, frame by frame. RDM and other start codes don't go through, so RDM can't reach the fixtures on this port.`
+                : 'No port receives: set another port to Receive or Sniffer.');
+        }
+        const kv = (rows) => rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+        this._setHtml($('thKv' + n), kv([
+            ['From', src ? `Port ${src}` : '--'],
+            ['Frames in', (t.in || 0).toLocaleString()],
+            ['Frames sent', (t.out || 0).toLocaleString()],
+            ['Dropped for a newer one', t.replaced ? `<span class="warn-text">${t.replaced.toLocaleString()}</span>` : '0'],
+        ]));
+    },
+
+    // ---- Sniffer: packet log ------------------------------------------------
+
+    snState(n) {
+        if (!this.sn) this.sn = {};
+        if (!this.sn[n]) this.snReset(n, null);
+        return this.sn[n];
+    },
+
+    snReset(n, epoch) {
+        if (!this.sn) this.sn = {};
+        const old = this.sn[n];
+        this.sn[n] = {
+            epoch, next: 1, expect: 0, rows: [], paused: old ? old.paused : false,
+            filter: old ? old.filter : 'all', t: 0, prevBreak: null, prevEnd: null, waiting: null,
+            c: { packets: 0, req: 0, resp: 0, noReply: 0, replyMin: null, replyMax: null, outside: 0,
+                 dub: 0, dubFound: 0, dubClash: 0, problems: 0, missed: 0 },
+            levelsSeen: 0, levelsBase: null, dirty: true,
+        };
+    },
+
+    snPoll() {
+        const n = this.ts.tab;
+        if (!this.tester || this.page !== 'tester' || typeof n !== 'number' || this.ts.roles[n] !== 'sniff') return;
+        const st = this.snState(n);
+        if (st.paused || document.hidden) return;
+        this.once('sniff', async () => {
+            const d = await this.api(`/api/tester/log?port=${n}&from=${st.next}`, { quiet: true });
+            this.snTake(n, d);
+            if (d && d.recs && d.recs.length >= 400) setTimeout(() => this.snPoll(), 50);   /* more waiting */
+        });
+    },
+
+    snTake(n, d) {
+        if (!d) return;
+        let st = this.snState(n);
+        if (!d.on) {
+            setText('snSum' + n, 'The packet log is not running (the port is starting, or the node has no memory for it).');
+            return;
+        }
+        if (st.epoch !== d.epoch) {
+            const fresh = st.epoch === null;
+            this.snReset(n, d.epoch);
+            st = this.sn[n];
+            if (!fresh) this.toast(`Port ${n}: the packet log started again`, 'info');
+        }
+        if (st.levelsBase === null) st.levelsBase = d.levels_seen || 0;
+        st.levelsSeen = (d.levels_seen || 0) - st.levelsBase;
+        for (const rec of d.recs || []) {
+            const seq = rec[0];
+            if (st.expect && seq > st.expect) st.c.missed += seq - st.expect;
+            st.expect = seq + 1;
+            this.snRecord(st, rec);
+        }
+        if (d.recs && d.recs.length) st.dirty = true;
+        st.next = d.next || st.next;
+        if (st.rows.length > SN_ROWS_MAX) st.rows.splice(0, st.rows.length - SN_ROWS_MAX);
+        this.snRender(n);
+    },
+
+    /** One log record -> one row (two for a request with a discovery reply) */
+    snRecord(st, rec) {
+        const [seq, len, done, flags, errAt, skipped, tb, td, tt, tl, hex] = rec;
+        const b = snBytes(hex || '');
+        const c = st.c;
+        c.packets++;
+        if (st.prevBreak !== null) st.t += (tb - st.prevBreak) >>> 0;
+        st.prevBreak = tb;
+        /* the break is seen one slot after it begins; no gap after level
+         * frames that were only counted (the packet before isn't listed) */
+        const gap = st.prevEnd === null || skipped ? null : Math.max(0, ((tb - st.prevEnd) >>> 0) - SN_BYTE_US);
+        st.prevEnd = tl;
+        const row = { seq, t: st.t, gap, kind: '', cls: '', from: '', to: '', what: '', len, note: '', warn: false,
+                      problem: false, rdm: false, hex: snHex(b) };
+        const problem = (text) => { row.problem = true; row.note = row.note ? `${row.note}; ${text}` : text; };
+        const waiting = st.waiting;
+        st.waiting = null;
+        let reply = false;
+        const sc = len > 0 ? b[0] : -1;
+        const body = done > 0 ? b.subarray(0, Math.min(done, b.length)) : b;
+
+        if (len === 0) {
+            row.kind = 'Break';
+            problem('a break and nothing after it');
+        } else if (sc === 0xCC) {
+            row.rdm = true;
+            const r = rdmDecode(body);
+            if (!r) {
+                row.kind = 'RDM';
+                row.cls = 'bad';
+                row.what = `${len} bytes`;
+                problem(done ? 'not a valid RDM packet' : 'cut short');
+            } else {
+                row.kind = RDM_CC[r.cc] || `CC 0x${r.cc.toString(16)}`;
+                row.from = r.src;
+                row.to = r.bcast ? (r.dest.startsWith('FFFF') ? 'everyone' : `all ${r.dest.slice(0, 4)}`) : r.dest;
+                const pd = rdmPdText(r);
+                const sub = r.sub ? ` · sub-device ${r.sub}` : '';
+                if (r.request) {
+                    c.req++;
+                    row.cls = 'info';
+                    row.what = r.pidName + sub + (pd ? ` · ${pd}` : '');
+                    row.dub = r.pid === 0x0001;
+                    if (row.dub) {
+                        c.dub++;
+                    } else if (!r.bcast) {
+                        st.waiting = { row, tn: r.tn, dest: r.dest };
+                    }
+                } else {
+                    c.resp++;
+                    row.cls = r.port === 2 ? 'warn' : 'in';
+                    row.what = `${r.pidName} ${RDM_RESP[r.port] || 'type ' + r.port}${sub}${pd ? ' · ' + pd : ''}${r.msgs ? ` · ${r.msgs} queued` : ''}`;
+                    if (waiting && waiting.tn === r.tn && waiting.dest === r.src) {
+                        reply = true;
+                        this.snReply(st, waiting.row, row, gap);
+                    } else {
+                        row.note = 'a reply to no request seen';
+                        row.warn = true;
+                    }
+                }
+                if (!r.sumOk) problem('checksum wrong');
+                if (!r.lenOk) problem('length and data length disagree');
+                if (!done) problem('cut short');
+            }
+        } else if (sc === 0x00) {
+            const slots = len - 1;
+            row.kind = 'DMX';
+            row.cls = 'out';
+            row.what = `${slots} slots` + (b.length > 1 ? ` · ${Array.from(b.subarray(1, 9)).join(' ')}${slots > 8 ? ' …' : ''}` : '');
+            if (!done) problem(`cut short after ${slots} slots`);
+            else if (len > done) row.note = `longer than the frames before (${done - 1} slots)`;
+        } else if (sc === 0xFE || sc === 0xAA) {
+            const u = dubDecode(b);
+            row.kind = 'DISC reply';
+            row.rdm = true;
+            row.what = u ? (u.ok ? `found ${u.uid}` : 'garbled') : `${len} bytes`;
+            problem('a discovery reply with a break before it');
+        } else {
+            row.kind = START_CODES[sc] || hex2(sc);
+            row.what = sc === 0x17 && b.length > 3 ? `"${snText(b.subarray(3))}"` : `${len - 1} slots`;
+        }
+        if (flags & SN_FLAG_FRAMING) problem(`framing error at slot ${errAt - 1}`);
+        if (flags & SN_FLAG_OVERFLOW) problem('bytes lost (UART overflow)');
+        if (waiting && !reply) {
+            waiting.row.note = 'no reply';
+            waiting.row.warn = true;
+            c.noReply++;
+        }
+        if (row.problem) c.problems++;
+        st.rows.push(row);
+
+        /* Bytes after the packet without a break: a discovery reply */
+        if (done > 0 && len > done) {
+            const tail = b.subarray(Math.min(done, b.length));
+            const t = { seq, t: st.t + ((tt - tb) >>> 0), gap: Math.max(0, ((tt - td) >>> 0) - SN_BYTE_US), kind: 'DISC reply',
+                        cls: 'in', from: '', to: '', what: '', len: len - done, note: '', warn: false, problem: false, rdm: true,
+                        hex: snHex(tail) };
+            if (row.dub) {
+                const u = dubDecode(tail);
+                if (u && u.ok) {
+                    c.dubFound++;
+                    t.from = u.uid;
+                    t.what = `found ${u.uid}`;
+                } else {
+                    c.dubClash++;
+                    t.what = 'several fixtures at once (a collision: normal in discovery)';
+                }
+                this.snReply(st, row, t, t.gap);
+                st.rows.push(t);
+            } else if (sc !== 0x00) {
+                t.kind = 'No break';
+                t.cls = 'bad';
+                t.what = `${len - done} bytes after the packet`;
+                t.problem = true;
+                c.problems++;
+                st.rows.push(t);
+            }
+        } else if (row.dub) {
+            row.note = 'no reply: nothing in this range';
+        }
+    },
+
+    snReply(st, req, resp, us) {
+        const c = st.c;
+        if (us === null) return;
+        resp.reply = us;
+        req.reply = us;
+        c.replyMin = c.replyMin === null ? us : Math.min(c.replyMin, us);
+        c.replyMax = c.replyMax === null ? us : Math.max(c.replyMax, us);
+        const out = us < SN_TURN_MIN_US ? 'too soon' : us > SN_TURN_MAX_US ? 'late' : '';
+        resp.note = `reply after ${snUs(us)}` + (out ? ` (${out}: E1.20 says 176 µs to 2 ms)` : '');
+        resp.warn = !!out;
+        req.note = `answered after ${snUs(us)}`;
+        if (out) c.outside++;
+    },
+
+    snRender(n) {
+        const st = this.snState(n);
+        const c = st.c;
+        const parts = [`${c.packets.toLocaleString()} logged`];
+        if (c.req || c.resp) parts.push(`RDM: ${plural(c.req, 'request')}, ${plural(c.resp, 'reply', 'replies')}` + (c.noReply ? `, <span class="warn-text">${c.noReply} unanswered</span>` : ''));
+        if (c.replyMin !== null) parts.push(`replies after ${snUs(c.replyMin)} – ${snUs(c.replyMax)}` + (c.outside ? ` (<span class="warn-text">${c.outside} outside E1.20</span>)` : ''));
+        if (c.dub) parts.push(`discovery: ${plural(c.dub, 'search', 'searches')}, ${c.dubFound} found, ${plural(c.dubClash, 'collision')}`);
+        if (c.problems) parts.push(`<span class="warn-text">${plural(c.problems, 'problem')}</span>`);
+        parts.push(`${st.levelsSeen.toLocaleString()} whole level frames counted`);
+        if (c.missed) parts.push(`<span class="warn-text">${c.missed.toLocaleString()} missed</span> (overwritten before the page read them)`);
+        if (st.paused) parts.push('<strong>paused</strong>');
+        this._setHtml($('snSum' + n), parts.join(' · '));
+        setText('snPause' + n, st.paused ? 'Resume' : 'Pause');
+        const f = $('snFilter' + n);
+        if (f && f.value !== st.filter) f.value = st.filter;
+        if (!st.dirty) return;
+        st.dirty = false;
+        const keep = st.filter === 'rdm' ? (r => r.rdm) : st.filter === 'problems' ? (r => r.problem || r.warn) : (() => true);
+        const rows = [];
+        for (let i = st.rows.length - 1; i >= 0 && rows.length < SN_SHOW; i--) if (keep(st.rows[i])) rows.push(st.rows[i]);
+        const body = $('snBody' + n);
+        if (!rows.length) {
+            this._setHtml(body, `<tr><td colspan="5" class="empty">${st.rows.length ? 'Nothing to show with this filter' : 'Nothing logged yet'}</td></tr>`);
+            return;
+        }
+        this._setHtml(body, rows.map(r => {
+            const note = r.note ? (r.problem ? `<span class="chip bad">${esc(r.note)}</span>` : r.warn ? `<span class="chip warn">${esc(r.note)}</span>`
+                : `<small>${esc(r.note)}</small>`) : '';
+            return `<tr title="${esc(r.hex.slice(0, 120))}${r.hex.length > 120 ? '…' : ''}"><td class="num">${(r.t / 1e6).toFixed(4)}</td><td class="num">${snUs(r.gap)}</td>` +
+                `<td><span class="chip ${r.cls}">${esc(r.kind)}</span></td><td class="mono">${esc(r.from)}${r.to ? ' → ' + esc(r.to) : ''}</td>` +
+                `<td class="det">${esc(r.what)}${r.what && note ? '<br>' : ''}${note}</td></tr>`;
+        }).join(''));
+    },
+
+    snFilter(n, v) {
+        const st = this.snState(n);
+        st.filter = v;
+        st.dirty = true;
+        this.snRender(n);
+    },
+
+    snPause(n) {
+        const st = this.snState(n);
+        st.paused = !st.paused;
+        this.snRender(n);
+        if (!st.paused) this.snPoll();
+    },
+
+    snClear(n) {
+        const st = this.snState(n);
+        const keep = { epoch: st.epoch, next: st.next, expect: st.expect, base: st.levelsBase + st.levelsSeen };
+        this.snReset(n, keep.epoch);
+        Object.assign(this.sn[n], { next: keep.next, expect: keep.expect, levelsBase: keep.base });
+        this.snRender(n);
+    },
+
+    async snLevels(n, on) {
+        try {
+            await this.post('/api/tester/log', { port: n, levels: on });
+        } catch (_) {
+            const cb = $('snLevels' + n);
+            if (cb) cb.checked = !on;
+        }
+    },
+
+    snCsv(n) {
+        const st = this.snState(n);
+        if (!st.rows.length) { this.toast('Nothing logged yet', 'info'); return; }
+        const q = v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+        const lines = ['record,time_s,gap_us,packet,from,to,details,timing,reply_us,length,problem,bytes_hex'];
+        for (const r of st.rows) {
+            lines.push([r.seq, (r.t / 1e6).toFixed(6), r.gap === null ? '' : Math.round(r.gap), r.kind, r.from, r.to, r.what,
+                        r.note, r.reply === undefined ? '' : Math.round(r.reply), r.len, r.problem ? 1 : 0, r.hex].map(q).join(','));
+        }
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+        const name = `${(document.title.split(' · ')[0] || 'node')}-port${n}-sniffer-${stamp}.csv`.replace(/[^\w.-]+/g, '_');
+        this.saveBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' }), name);
     },
 
     // ---- Cable test ---------------------------------------------------------

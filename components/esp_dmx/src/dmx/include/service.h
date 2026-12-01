@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "dmx/include/parameter.h"
+#include "dmx/include/tap.h"
 #include "dmx/include/types.h"
 #include "esp_check.h"
 #include "freertos/queue.h"
@@ -197,6 +198,11 @@ typedef struct dmx_driver_t {
     int64_t last_pos_edge_ts;  // Timestamp of the last positive edge on the sniffer pin.
     int64_t last_neg_edge_ts;  // Timestamp of the last negative edge on the sniffer pin.
   } sniffer;
+
+  /* WIFIDMX: packet log of a receiving port (tap.h). Not the sniffer above,
+  which measures break and MAB on a GPIO. Before device: that one ends in a
+  flexible array. */
+  dmx_tap_t tap;
 
   // DMX device information
   struct dmx_driver_device_t {

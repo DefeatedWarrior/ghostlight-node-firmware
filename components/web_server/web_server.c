@@ -1148,6 +1148,12 @@ static esp_err_t api_ports_status_handler(httpd_req_t *req)
                                            sync == MERGE_SYNC_SACN ? "sacn" : "none");
         cJSON_AddNumberToObject(o, "scene", scene_active(p));
         cJSON_AddBoolToObject(o, "failsafe", merge_engine_in_failsafe(p));
+        if (config_port_has_bias(p)) {
+            /* the setting, and what the switch does right now */
+            cJSON_AddStringToObject(o, "bias", config_bias_name(pc->bias) ? config_bias_name(pc->bias) : "off");
+            int on = s_hooks && s_hooks->bias_state ? s_hooks->bias_state(p) : -1;
+            if (on >= 0) cJSON_AddBoolToObject(o, "bias_on", on == 1);
+        }
         if (dmx_tester_enabled()) {
             cJSON_AddStringToObject(o, "tester_role", config_tester_role_name(cfg->tester.ports[p - 1].role));
         }
@@ -1294,6 +1300,14 @@ static esp_err_t api_system_info_handler(httpd_req_t *req)
         cJSON_AddBoolToObject(feat, "mdns", WEB_HAS(CONFIG_NODE_MDNS));
         cJSON_AddBoolToObject(feat, "tester", WEB_HAS(CONFIG_NODE_TESTER));
         cJSON_AddBoolToObject(feat, "leds", web_board_has_leds());
+        bool bias = false;
+        for (int p = 1; p <= CONFIG_DMX_PORTS; p++) bias |= config_port_has_bias(p);
+        cJSON_AddBoolToObject(feat, "bias", bias);
+        /* the ports with a line bias switch */
+        cJSON *bp = bias ? cJSON_AddArrayToObject(json, "bias_ports") : NULL;
+        for (int p = 1; bp && p <= CONFIG_DMX_PORTS; p++) {
+            if (config_port_has_bias(p)) cJSON_AddItemToArray(bp, cJSON_CreateNumber(p));
+        }
     }
     cJSON *tst = cJSON_AddObjectToObject(json, "tester");
     if (tst) {

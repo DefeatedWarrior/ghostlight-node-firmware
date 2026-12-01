@@ -78,6 +78,8 @@ static void set_everything(config_t *c)
         p->send_count = 2;
         CHECK(config_parse_ipv4("10.2.70.20", &p->send_list[0]));
         CHECK(config_parse_ipv4("192.168.1.255", &p->send_list[1]));
+        /* only a port with a bias switch can keep anything but off */
+        p->bias = config_port_has_bias(i + 1) ? (i ? PORT_BIAS_AUTO : PORT_BIAS_ON) : PORT_BIAS_OFF;
     }
     c->network.ap_captive = false;
     c->merge.timeout_seconds = 60;
@@ -226,6 +228,146 @@ static void test_led_brightness(void)
     c.node_info.led_brightness = 250;                          /* damaged file */
     CHECK(config_sanitize(&c));
     CHECK_EQ(c.node_info.led_brightness, 100);
+}
+
+/* ---- line bias ------------------------------------------------------------
+ * Built twice: test_config (ESP-NODE-2RDM, no bias switches) and
+ * test_config_rev1 (Ghostlight rev1, a switch on each port). */
+
+#if CONFIG_BOARD_GHOSTLIGHT_REV1
+#define HAS_BIAS 1
+#else
+#define HAS_BIAS 0
+#endif
+
+static void test_bias_board(void)
+{
+    for (int p = 1; p <= CONFIG_DMX_PORTS; p++) CHECK_EQ(config_port_has_bias(p), HAS_BIAS);
+    CHECK(!config_port_has_bias(0));
+    CHECK(!config_port_has_bias(CONFIG_DMX_PORTS + 1));
+    CHECK_STR(config_bias_name(PORT_BIAS_OFF), "off");
+    CHECK_STR(config_bias_name(PORT_BIAS_ON), "on");
+    CHECK_STR(config_bias_name(PORT_BIAS_AUTO), "auto");
+    CHECK(config_bias_name(PORT_BIAS_LAST + 1) == NULL);
+}
+
+/* Auto where there is a switch (what firmware up to 1.2.3 did on its own) */
+#define BIAS_DEFAULT (HAS_BIAS ? PORT_BIAS_AUTO : PORT_BIAS_OFF)
+
+static void test_bias_default_and_old_config(void)
+{
+    for (int i = 0; i < CONFIG_DMX_PORTS; i++) CHECK_EQ(cfg->ports[i].bias, BIAS_DEFAULT);
+    /* a settings file from before the bias setting: every port loads with
+     * the default, so updating changes nothing on the line */
+    const char *old = "{\"port1\":{\"mode\":1,\"universe_primary\":3},\"port2\":{\"mode\":2}}";
+    host_storage_put("config.json", old, strlen(old));
+    config_init();
+    CHECK_EQ(config_load(), ESP_OK);
+    CHECK_EQ(cfg->ports[0].universe_primary, 3);
+    for (int i = 0; i < CONFIG_DMX_PORTS; i++) CHECK_EQ(cfg->ports[i].bias, BIAS_DEFAULT);
+    /* and it is written out from then on */
+    char *json = NULL;
+    CHECK_EQ(config_to_json(&json), ESP_OK);
+    CHECK(json && strstr(json, HAS_BIAS ? "\"bias\":\"auto\"" : "\"bias\":\"off\"") != NULL);
+    free(json);
+}
+
+static void test_bias_json(void)
+{
+    CHECK_EQ(config_from_json("{\"port1\":{\"bias\":\"auto\"},\"port2\":{\"bias\":\"on\"}}"), ESP_OK);
+    CHECK_EQ(cfg->ports[0].bias, HAS_BIAS ? PORT_BIAS_AUTO : PORT_BIAS_OFF);
+    CHECK_EQ(cfg->ports[1].bias, HAS_BIAS ? PORT_BIAS_ON : PORT_BIAS_OFF);   /* no switch: forced off */
+    CHECK_EQ(config_from_json("{\"port1\":{\"merge_mode\":1}}"), ESP_OK);
+    CHECK_EQ(cfg->ports[0].bias, HAS_BIAS ? PORT_BIAS_AUTO : PORT_BIAS_OFF);   /* left alone when absent */
+    char *json = NULL;
+    CHECK_EQ(config_to_json(&json), ESP_OK);
+    CHECK(json && strstr(json, HAS_BIAS ? "\"bias\":\"auto\"" : "\"bias\":\"off\"") != NULL);
+    free(json);
+    /* an unknown value is off, the safe state */
+    CHECK_EQ(config_from_json("{\"port1\":{\"bias\":\"sometimes\"},\"port2\":{\"bias\":1}}"), ESP_OK);
+    CHECK_EQ(cfg->ports[0].bias, PORT_BIAS_OFF);
+    CHECK_EQ(cfg->ports[1].bias, PORT_BIAS_OFF);
+    CHECK_EQ(config_from_json("{\"port1\":{\"bias\":\"off\"}}"), ESP_OK);
+    CHECK_EQ(cfg->ports[0].bias, PORT_BIAS_OFF);
+}
+
+static void test_bias_sanitize(void)
+{
+    config_t c = *cfg;
+    c.ports[0].bias = 7;                                    /* damaged file */
+    CHECK(config_sanitize(&c));
+    CHECK_EQ(c.ports[0].bias, PORT_BIAS_OFF);
+    c.ports[0].bias = PORT_BIAS_ON;
+    c.ports[1].bias = PORT_BIAS_AUTO;
+    CHECK_EQ(config_sanitize(&c), !HAS_BIAS);              /* fixed only without switches */
+    CHECK_EQ(c.ports[0].bias, HAS_BIAS ? PORT_BIAS_ON : PORT_BIAS_OFF);
+    CHECK_EQ(c.ports[1].bias, HAS_BIAS ? PORT_BIAS_AUTO : PORT_BIAS_OFF);
+    CHECK(!config_sanitize(&c));                            /* and then it is clean */
+}
+
+static void test_bias_auto_resolves(void)
+{
+    static const struct { uint8_t mode; bool on; } k_auto[] = {
+        { DMX_MODE_DISABLED,      false },
+        { DMX_MODE_OUTPUT,        true  },   /* transmits */
+        { DMX_MODE_INPUT,         false },   /* listens */
+        { DMX_MODE_RDM_MASTER,    true  },   /* transmits */
+        { DMX_MODE_RDM_RESPONDER, false },   /* listens (and answers) */
+    };
+    port_config_t pc = cfg->ports[0];
+    for (size_t i = 0; i < sizeof(k_auto) / sizeof(k_auto[0]); i++) {
+        pc.mode = (dmx_mode_t)k_auto[i].mode;
+        pc.rdm_enabled = true;
+        pc.bias = PORT_BIAS_AUTO;
+        CHECK_EQ(config_port_bias_on(&pc), k_auto[i].on);
+        pc.rdm_enabled = false;
+        CHECK_EQ(config_port_bias_on(&pc), k_auto[i].on);   /* RDM on an output doesn't matter */
+        pc.bias = PORT_BIAS_ON;
+        CHECK(config_port_bias_on(&pc));                    /* on: whatever the mode */
+        pc.bias = PORT_BIAS_OFF;
+        CHECK(!config_port_bias_on(&pc));                   /* off: whatever the mode */
+    }
+    pc.mode = DMX_MODE_OUTPUT;
+    pc.bias = 9;
+    CHECK(!config_port_bias_on(&pc));                       /* unknown: off */
+    /* a port that isn't running (stopped, failed to start) counts as disabled */
+    CHECK(!config_bias_wanted(PORT_BIAS_AUTO, DMX_MODE_DISABLED));
+    CHECK(config_bias_wanted(PORT_BIAS_ON, DMX_MODE_DISABLED));
+    CHECK(!config_bias_wanted(PORT_BIAS_OFF, DMX_MODE_RDM_MASTER));
+    /* tester jobs keep the port's bias setting and resolve it by the job */
+    cfg->ports[0].bias = PORT_BIAS_AUTO;
+    static const struct { uint8_t role; bool on; } k_roles[] = {
+        { TESTER_ROLE_OFF, false }, { TESTER_ROLE_SEND, true },
+        { TESTER_ROLE_RECEIVE, false }, { TESTER_ROLE_RDM, true },
+        { TESTER_ROLE_SNIFF, false }, { TESTER_ROLE_THRU, true },
+    };
+    for (size_t i = 0; i < sizeof(k_roles) / sizeof(k_roles[0]); i++) {
+        cfg->tester.ports[0].role = k_roles[i].role;
+        config_tester_port_settings(cfg, 1, &pc);
+        CHECK_EQ(pc.bias, PORT_BIAS_AUTO);
+        CHECK_EQ(config_port_bias_on(&pc), k_roles[i].on);
+    }
+}
+
+static void test_bias_update_problem(void)
+{
+    struct { const char *json; bool ok; } cases[] = {
+        { "{\"port1\":{\"bias\":\"off\"}}", true },
+        { "{\"port1\":{\"bias\":\"on\"}}", true },
+        { "{\"port2\":{\"bias\":\"auto\"}}", true },
+        { "{\"port1\":{\"bias\":\"Auto\"}}", false },
+        { "{\"port1\":{\"bias\":\"\"}}", false },
+        { "{\"port1\":{\"bias\":1}}", false },
+        { "{\"port1\":{\"bias\":true}}", false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cJSON *doc = cJSON_Parse(cases[i].json);
+        CHECK(doc != NULL);
+        const char *problem = config_update_problem(doc);
+        CHECK_EQ(problem == NULL, cases[i].ok);
+        if (problem) CHECK_STR(problem, "Bias must be \"off\", \"on\" or \"auto\"");
+        cJSON_Delete(doc);
+    }
 }
 
 static void test_bool_fields_accept_numbers(void)
@@ -604,6 +746,51 @@ static void test_local_dmx_sanitize(void)
     config_tester_port_settings(cfg, 2, &t);
     CHECK_EQ(t.local_inputs, 0);
     CHECK(!t.local_only);
+}
+
+/* Sniffer and pass-through: their names, the port job each one runs as, and
+ * which port a pass-through re-sends */
+static void test_tester_sniff_and_thru(void)
+{
+    CHECK_STR(config_tester_role_name(TESTER_ROLE_SNIFF), "sniff");
+    CHECK_STR(config_tester_role_name(TESTER_ROLE_THRU), "thru");
+    CHECK_EQ(config_tester_role_from_name("sniff"), TESTER_ROLE_SNIFF);
+    CHECK_EQ(config_tester_role_from_name("thru"), TESTER_ROLE_THRU);
+    CHECK_EQ(config_tester_role_from_name("Sniff"), -1);
+    CHECK_STR(config_tester_role_name(TESTER_ROLE_LAST + 1), "off");
+
+    CHECK_EQ(config_from_json("{\"tester\":{\"ports\":[{\"role\":\"thru\"},{\"role\":\"sniff\"}]}}"),
+             ESP_OK);
+    CHECK_EQ(cfg->tester.ports[0].role, TESTER_ROLE_THRU);
+    CHECK_EQ(cfg->tester.ports[1].role, TESTER_ROLE_SNIFF);
+    CHECK(!config_sanitize(cfg));                 /* both fine on two ports */
+
+    port_config_t t;
+    config_tester_port_settings(cfg, 2, &t);      /* the sniffer never drives the line */
+    CHECK_EQ(t.mode, DMX_MODE_INPUT);
+    CHECK(!t.rdm_enabled);
+    config_tester_port_settings(cfg, 1, &t);      /* pass-through sends */
+    CHECK_EQ(t.mode, DMX_MODE_OUTPUT);
+    CHECK(!t.rdm_enabled);
+
+    /* the source: the other port that receives or sniffs */
+    CHECK_EQ(config_tester_thru_source(cfg, 1), 2);
+    CHECK_EQ(config_tester_thru_source(cfg, 2), 0);   /* not a pass-through */
+    CHECK_EQ(config_tester_thru_source(cfg, 0), 0);
+    CHECK_EQ(config_tester_thru_source(cfg, CONFIG_DMX_PORTS + 1), 0);
+    cfg->tester.ports[1].role = TESTER_ROLE_RECEIVE;
+    CHECK_EQ(config_tester_thru_source(cfg, 1), 2);
+    cfg->tester.ports[1].role = TESTER_ROLE_SEND;     /* nothing comes in */
+    CHECK_EQ(config_tester_thru_source(cfg, 1), 0);
+    cfg->tester.ports[1].role = TESTER_ROLE_THRU;     /* two pass-throughs: neither has one */
+    CHECK_EQ(config_tester_thru_source(cfg, 1), 0);
+    CHECK_EQ(config_tester_thru_source(cfg, 2), 0);
+
+    /* names in the saved settings */
+    char *text = NULL;
+    CHECK_EQ(config_to_json(&text), ESP_OK);
+    CHECK(text != NULL && strstr(text, "\"thru\"") != NULL);
+    free(text);
 }
 
 static void test_port_loss_and_delta(void)
@@ -1107,7 +1294,14 @@ int main(void)
     RUN(test_wrong_types_ignored);
     RUN(test_from_json_clamps_numbers);
     RUN(test_port_loss_and_delta);
+    RUN(test_tester_sniff_and_thru);
     RUN(test_led_brightness);
+    RUN(test_bias_board);
+    RUN(test_bias_default_and_old_config);
+    RUN(test_bias_json);
+    RUN(test_bias_sanitize);
+    RUN(test_bias_auto_resolves);
+    RUN(test_bias_update_problem);
     RUN(test_bool_fields_accept_numbers);
     RUN(test_long_strings_truncated);
     RUN(test_web_api_cannot_set_credentials);

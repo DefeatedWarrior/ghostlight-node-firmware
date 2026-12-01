@@ -7,7 +7,7 @@ idf_component_register(
        # DMX driver and sniffer
        "src/dmx/service.c" "src/dmx/driver.c"
        "src/dmx/io.c" "src/dmx/device.c" "src/dmx/parameter.c"
-       "src/dmx/sniffer.c" 
+       "src/dmx/sniffer.c" "src/dmx/tap.c"
 
        # RDM driver
        "src/rdm/driver.c"

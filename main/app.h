@@ -35,7 +35,9 @@
  * from config_t.tester. Art-Net, sACN, the RDM bridge and scenes are not
  * started; the ports run the tester jobs (config_tester_port_settings()),
  * send ports output the dmx_tester levels and receive ports feed the
- * dmx_tester statistics instead of the network.
+ * dmx_tester statistics instead of the network. Sniffer ports are receive
+ * ports with the packet log on; a pass-through port sends each level frame
+ * its source port receives, as it arrives (app_routing.c).
  *
  * Callbacks from the network and DMX tasks only read g_app.route and set
  * event bits; everything that changes state runs on the main task.
@@ -58,6 +60,7 @@
 
 #define NPORTS      CONFIG_DMX_PORTS
 #define APP_SEND_NODES_MAX 8   /* ArtDmx unicast copies per frame (send_to "nodes") */
+#define APP_THRU_NONE 0xFF     /* g_app.thru_from: a pass-through port with no source */
 
 /* Main task event bits (g_app.events) */
 #define EV_APPLY    BIT0   /* apply config to the running system */
@@ -110,6 +113,10 @@ typedef struct {
     volatile int64_t web_identify_until; /* web "Identify" button, 0 = off */
     volatile uint8_t startup_mask;       /* ports showing their power-on scene */
     bool tester;                         /* started in DMX tester mode (no Art-Net / sACN) */
+    /* tester pass-through: port p re-sends the level frames of port
+     * thru_from[p - 1] (config_tester_thru_source()); 0 = no pass-through,
+     * APP_THRU_NONE = pass-through with no port to take them from */
+    volatile uint8_t thru_from[NPORTS];
     volatile bool safe_mode;             /* boot-loop guard: DMX ports off (app_boot_guard.c) */
 } app_state_t;
 
@@ -178,6 +185,13 @@ void app_web_identify(uint32_t seconds);
 uint32_t app_web_identify_left(void);
 /* Starts the reset button and port LED tasks (if the board has them) */
 void app_indicator_start_tasks(void);
+
+/* app_bias.c: RS-485 line bias switches (BOARD_DMX_BIAS_GPIO) */
+void app_bias_init(void);                /* first thing: drives every bias pin low */
+void app_bias_follow_ports(void);        /* right after dmx_handler_init() */
+/* from app_apply_config(): the port's port_bias_t; safe mode never biases */
+void app_bias_setting(int port, uint8_t setting, bool safe_mode);
+int app_bias_state(int port);            /* 1 on, 0 off, -1 no switch on the port */
 
 /* app_boot_guard.c */
 void app_boot_guard_begin(void);         /* right after diag_init() */

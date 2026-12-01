@@ -36,7 +36,7 @@ uint32_t web_client_ip(httpd_req_t *req);
 /** Register the DMX tester routes (web_tester.c) */
 void web_tester_register(httpd_handle_t server);
 /** Number of routes web_tester_register() adds */
-#define WEB_TESTER_ROUTES 6
+#define WEB_TESTER_ROUTES 8
 
 /** Restart the node after @p ms, once the HTTP response has gone out */
 void web_restart_later(uint32_t ms);

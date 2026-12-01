@@ -120,6 +120,22 @@ typedef enum {
 #define SEND_TO_LAST SEND_TO_LIST
 #define CONFIG_SEND_LIST_MAX 4
 
+/* RS-485 line bias (port_config_t.bias), on boards with a bias switch per
+ * port (BOARD_DMX_BIAS_GPIO). Bias holds a line that nobody drives at a
+ * defined idle level; the device that transmits normally provides it, and a
+ * line should get it from one device only. JSON: "bias": "off" | "on" | "auto" */
+typedef enum {
+    PORT_BIAS_OFF = 0,   /* switch open: the hardware's own state at reset */
+    PORT_BIAS_ON,        /* biased whatever the port does */
+    PORT_BIAS_AUTO,      /* follows what the port is doing: biased while it
+                            runs as DMX output or RDM controller (E1.20 has
+                            the controller bias the line), not while it
+                            listens (DMX input, RDM responder) or is stopped */
+} port_bias_t;
+#define PORT_BIAS_LAST    PORT_BIAS_AUTO
+/* On a port with a switch; it is what firmware up to 1.2.3 did on its own */
+#define PORT_BIAS_DEFAULT PORT_BIAS_AUTO
+
 // Port configuration
 typedef struct {
     dmx_mode_t mode;
@@ -167,10 +183,29 @@ typedef struct {
     uint8_t send_to;
     uint8_t send_count;
     uint32_t send_list[CONFIG_SEND_LIST_MAX];   /* IPv4, network byte order */
+
+    /* Line bias, a port_bias_t. Always PORT_BIAS_OFF on a port the board has
+     * no bias switch for (config_port_has_bias()) */
+    uint8_t bias;
 } port_config_t;
 
 /** "all" / "nodes" / "list" */
 const char *config_send_to_name(uint8_t send_to);
+
+/** "off" / "on" / "auto", NULL when @p bias is no port_bias_t */
+const char *config_bias_name(uint8_t bias);
+
+/** True when the board has a bias switch on @p port (1-based) */
+bool config_port_has_bias(int port);
+
+/** Whether bias setting @p bias wants the switch closed while the port runs
+ *  in @p mode (DMX_MODE_DISABLED: not running). Auto: on for DMX output and
+ *  RDM controller. The caller still checks config_port_has_bias() and safe
+ *  mode */
+bool config_bias_wanted(uint8_t bias, dmx_mode_t mode);
+
+/** config_bias_wanted() for @p pc's setting in @p pc's mode */
+bool config_port_bias_on(const port_config_t *pc);
 
 /** Bits of every port on the board, for port_config_t.local_inputs */
 #define CONFIG_PORT_BITS ((uint8_t)((1u << CONFIG_DMX_PORTS) - 1))
@@ -182,8 +217,12 @@ typedef enum {
     TESTER_ROLE_SEND,      /* DMX output: levels, test patterns, output timing */
     TESTER_ROLE_RECEIVE,   /* DMX input: levels, analyser, flicker watch */
     TESTER_ROLE_RDM,       /* RDM controller: discovery, identify, addressing */
+    TESTER_ROLE_SNIFF,     /* listens only: what receive shows, plus a log of every
+                              packet (RDM requests and replies, discovery) with timing */
+    TESTER_ROLE_THRU,      /* DMX output re-sending, frame by frame, the level frames
+                              another port receives (config_tester_thru_source()) */
 } tester_role_t;
-#define TESTER_ROLE_LAST TESTER_ROLE_RDM
+#define TESTER_ROLE_LAST TESTER_ROLE_THRU
 
 typedef struct {
     uint8_t role;          /* tester_role_t */
@@ -389,6 +428,12 @@ int config_tester_role_from_name(const char *name);
  * settings with the mode, RDM and output timing taken from the tester.
  */
 void config_tester_port_settings(const config_t *c, int port, port_config_t *out);
+/**
+ * The port a pass-through port (TESTER_ROLE_THRU) re-sends: the first other
+ * port that receives (TESTER_ROLE_RECEIVE or TESTER_ROLE_SNIFF). 0 if @p port
+ * is no pass-through port or no port receives.
+ */
+int config_tester_thru_source(const config_t *c, int port);
 
 /**
  * @brief Clamp every field of @p cfg to a valid value and make sure all

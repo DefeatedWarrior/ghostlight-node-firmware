@@ -141,6 +141,7 @@ static void port_defaults(port_config_t *p, uint16_t artnet, uint16_t sacn)
     p->send_to = SEND_TO_ALL;
     p->send_count = 0;
     memset(p->send_list, 0, sizeof(p->send_list));
+    p->bias = PORT_BIAS_DEFAULT;
 }
 
 /* Port n defaults: Art-Net n-1 (0:0:n-1), sACN n */
@@ -176,6 +177,7 @@ static void config_set_defaults_into(config_t *c)
     /* Common console convention: "Universe 1" = Art-Net 0:0:0 = sACN 1 */
     for (int i = 0; i < CONFIG_DMX_PORTS; i++) {
         port_defaults(&c->ports[i], DEF_ARTNET(i), DEF_SACN(i));
+        if (!config_port_has_bias(i + 1)) c->ports[i].bias = PORT_BIAS_OFF;   /* no switch */
     }
 
     c->merge.timeout_seconds = 3;
@@ -272,6 +274,45 @@ static int send_to_from_name(const char *name)
     return -1;
 }
 
+static const char *const k_bias_names[] = {"off", "on", "auto"};
+
+const char *config_bias_name(uint8_t bias)
+{
+    return bias <= PORT_BIAS_LAST ? k_bias_names[bias] : NULL;
+}
+
+static int bias_from_name(const char *name)
+{
+    for (int i = 0; name && i <= PORT_BIAS_LAST; i++) {
+        if (strcmp(name, k_bias_names[i]) == 0) return i;
+    }
+    return -1;
+}
+
+bool config_port_has_bias(int port)
+{
+    static const int8_t pins[CONFIG_DMX_PORTS] = BOARD_DMX_BIAS_GPIO;
+    return port >= 1 && port <= CONFIG_DMX_PORTS && pins[port - 1] >= 0;
+}
+
+bool config_bias_wanted(uint8_t bias, dmx_mode_t mode)
+{
+    switch (bias) {
+    case PORT_BIAS_ON:
+        return true;
+    case PORT_BIAS_AUTO:
+        /* the transmitting end biases the line; a listener adds none */
+        return mode == DMX_MODE_OUTPUT || mode == DMX_MODE_RDM_MASTER;
+    default:
+        return false;
+    }
+}
+
+bool config_port_bias_on(const port_config_t *pc)
+{
+    return config_bias_wanted(pc->bias, pc->mode);
+}
+
 bool config_parse_ipv4(const char *s, uint32_t *out)
 {
     if (!s) return false;
@@ -341,6 +382,7 @@ static bool sanitize_port(port_config_t *p, uint16_t def_artnet, uint16_t def_sa
     CLAMP_FIELD(p->mab_us, CONFIG_DMX_MAB_MIN, CONFIG_DMX_MAB_MAX, CONFIG_DMX_MAB_DEFAULT);
     CLAMP_FIELD(p->out_slots, CONFIG_DMX_SLOTS_MIN, CONFIG_DMX_SLOTS_MAX, CONFIG_DMX_SLOTS_MAX);
     CLAMP_FIELD(p->loss_behavior, LOSS_AS_NODE, LOSS_LAST, LOSS_AS_NODE);
+    CLAMP_FIELD(p->bias, PORT_BIAS_OFF, PORT_BIAS_LAST, PORT_BIAS_OFF);
 
     /* Settings for features this firmware was built without (menuconfig:
      * ESP-NODE > Features) fall back to what the node can do */
@@ -379,10 +421,15 @@ static bool sanitize_tester_port(tester_port_config_t *t)
 #if !CONFIG_NODE_RDM
     if (t->role == TESTER_ROLE_RDM) { t->role = TESTER_ROLE_SEND; changed = true; }
 #endif
+#if CONFIG_DMX_PORTS < 2
+    if (t->role == TESTER_ROLE_THRU) { t->role = TESTER_ROLE_OFF; changed = true; }   /* nothing to pass on */
+#endif
     return changed;
 }
 
-static const char *const TESTER_ROLE_NAMES[] = {"off", "send", "receive", "rdm"};
+static const char *const TESTER_ROLE_NAMES[] = {"off", "send", "receive", "rdm", "sniff", "thru"};
+_Static_assert(sizeof(TESTER_ROLE_NAMES) / sizeof(TESTER_ROLE_NAMES[0]) == TESTER_ROLE_LAST + 1,
+               "a name for every tester role");
 
 const char *config_tester_role_name(uint8_t role)
 {
@@ -405,6 +452,8 @@ void config_tester_port_settings(const config_t *c, int port, port_config_t *out
     case TESTER_ROLE_SEND:    out->mode = DMX_MODE_OUTPUT;     break;
     case TESTER_ROLE_RECEIVE: out->mode = DMX_MODE_INPUT;      break;
     case TESTER_ROLE_RDM:     out->mode = DMX_MODE_RDM_MASTER; break;
+    case TESTER_ROLE_SNIFF:   out->mode = DMX_MODE_INPUT;      break;   /* never drives the line */
+    case TESTER_ROLE_THRU:    out->mode = DMX_MODE_OUTPUT;     break;
     default:                  out->mode = DMX_MODE_DISABLED;   break;
     }
     out->rdm_enabled = t->role == TESTER_ROLE_RDM;
@@ -420,6 +469,18 @@ void config_tester_port_settings(const config_t *c, int port, port_config_t *out
     out->local_only = false;
     out->send_to = SEND_TO_ALL;
     out->send_count = 0;
+}
+
+int config_tester_thru_source(const config_t *c, int port)
+{
+    if (port < 1 || port > CONFIG_DMX_PORTS || c->tester.ports[port - 1].role != TESTER_ROLE_THRU) {
+        return 0;
+    }
+    for (int q = 1; q <= CONFIG_DMX_PORTS; q++) {
+        uint8_t role = c->tester.ports[q - 1].role;
+        if (q != port && (role == TESTER_ROLE_RECEIVE || role == TESTER_ROLE_SNIFF)) return q;
+    }
+    return 0;
 }
 
 static void terminate(char *s, size_t size)
@@ -504,6 +565,11 @@ bool config_sanitize(config_t *c)
         }
         if (p->local_only && !p->local_inputs) {
             p->local_only = false;
+            changed = true;
+        }
+        /* No bias switch on this port: nothing to turn on */
+        if (p->bias != PORT_BIAS_OFF && !config_port_has_bias(i + 1)) {
+            p->bias = PORT_BIAS_OFF;
             changed = true;
         }
     }
@@ -893,6 +959,7 @@ static cJSON *port_to_json(const port_config_t *p)
         snprintf(ip, sizeof(ip), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
         cJSON_AddItemToArray(list, cJSON_CreateString(ip));
     }
+    cJSON_AddStringToObject(o, "bias", config_bias_name(p->bias) ? config_bias_name(p->bias) : "off");
     return o;
 }
 
@@ -1086,6 +1153,13 @@ static void port_from_json(const cJSON *obj, port_config_t *p, bool *had_sacn)
     if (cJSON_IsString(st)) {
         int k = send_to_from_name(st->valuestring);
         if (k >= 0) p->send_to = (uint8_t)k;
+    }
+    /* Bias: anything but a known name is "off", the hardware's safe state
+     * (the web API refuses it first: config_update_problem()) */
+    const cJSON *bias = cJSON_GetObjectItemCaseSensitive(obj, "bias");
+    if (bias) {
+        int k = cJSON_IsString(bias) ? bias_from_name(bias->valuestring) : -1;
+        p->bias = k >= 0 ? (uint8_t)k : PORT_BIAS_OFF;
     }
     /* "send_list" replaces the whole list; anything that isn't an address is dropped */
     const cJSON *list = cJSON_GetObjectItemCaseSensitive(obj, "send_list");
@@ -1335,6 +1409,10 @@ const char *config_update_problem(const cJSON *doc)
         const cJSON *st = cJSON_GetObjectItemCaseSensitive(port, "send_to");
         if (st && (!cJSON_IsString(st) || send_to_from_name(st->valuestring) < 0)) {
             return "Send to must be \"all\", \"nodes\" or \"list\"";
+        }
+        const cJSON *bias = cJSON_GetObjectItemCaseSensitive(port, "bias");
+        if (bias && (!cJSON_IsString(bias) || bias_from_name(bias->valuestring) < 0)) {
+            return "Bias must be \"off\", \"on\" or \"auto\"";
         }
         const cJSON *list = cJSON_GetObjectItemCaseSensitive(port, "send_list");
         if (list) {
