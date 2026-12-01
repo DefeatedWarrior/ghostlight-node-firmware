@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "led_manager.h"
 #include "merge_engine.h"
 #include "dmx_tools.h"
@@ -60,8 +61,21 @@ static bool identify_any(void)
     return false;
 }
 
+/* The factory-reset warning is on the LED (BOOT held) */
+static volatile bool s_reset_warning;
+
+/* Status LED brightness: the setting (node_info.led_brightness), except that
+ * locate / identify and the factory-reset warning always show at full
+ * brightness, so a dimmed or dark node can still be found. */
+void app_apply_led_brightness(void)
+{
+    uint8_t pct = config_get()->node_info.led_brightness;
+    led_manager_set_brightness((identify_any() || s_reset_warning) ? 100 : pct);
+}
+
 void app_update_indicator(void)
 {
+    app_apply_led_brightness();
     bool locate = identify_any();
     if (locate) {
         led_manager_set_custom((rgb_color_t){255, 255, 255}, LED_BEHAVIOR_FAST_BLINK, 0, 1);
@@ -122,18 +136,76 @@ static bool board_has_port_leds(void)
     return false;
 }
 
+/* Port LEDs are dimmed with LEDC PWM, on the same brightness setting and
+ * curve as the status LED (led_manager). Timer 1, channels 0..NPORTS-1. */
+#define PORT_LED_MODE    LEDC_LOW_SPEED_MODE
+#define PORT_LED_TIMER   LEDC_TIMER_1
+#define PORT_LED_BITS    LEDC_TIMER_10_BIT
+#define PORT_LED_MAX     ((1u << 10) - 1)
+
+static bool s_port_led_pwm;   /* false: LEDC failed, plain on / off */
+
+static void port_leds_init(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = PORT_LED_MODE,
+        .duty_resolution = PORT_LED_BITS,
+        .timer_num = PORT_LED_TIMER,
+        .freq_hz = 2000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    s_port_led_pwm = ledc_timer_config(&timer) == ESP_OK;
+    for (int p = 0; p < NPORTS; p++) {
+        if (k_port_led[p] < 0) continue;
+        if (s_port_led_pwm) {
+            const ledc_channel_config_t ch = {
+                .gpio_num = k_port_led[p],
+                .speed_mode = PORT_LED_MODE,
+                .channel = (ledc_channel_t)p,
+                .timer_sel = PORT_LED_TIMER,
+                .duty = 0,
+            };
+            if (ledc_channel_config(&ch) == ESP_OK) continue;
+            s_port_led_pwm = false;
+        }
+        ESP_LOGW(TAG, "Port LEDs: no PWM, so no dimming");
+        break;
+    }
+    if (!s_port_led_pwm) {
+        for (int p = 0; p < NPORTS; p++) {
+            if (k_port_led[p] < 0) continue;
+            gpio_reset_pin(k_port_led[p]);
+            gpio_set_direction(k_port_led[p], GPIO_MODE_OUTPUT);
+            gpio_set_level(k_port_led[p], 0);
+        }
+    }
+}
+
+/* Port LED @p p on at @p percent brightness (square law, like the status
+ * LED), or off */
+static void port_led_set(int p, bool on, uint8_t percent)
+{
+    if (!s_port_led_pwm) {
+        gpio_set_level(k_port_led[p], on && percent);
+        return;
+    }
+    uint32_t duty = 0;
+    if (on && percent) {
+        duty = ((uint32_t)percent * percent * PORT_LED_MAX + 5000u) / 10000u;
+        if (duty == 0) duty = 1;
+    }
+    if (ledc_get_duty(PORT_LED_MODE, (ledc_channel_t)p) != duty) {
+        ledc_set_duty(PORT_LED_MODE, (ledc_channel_t)p, duty);
+        ledc_update_duty(PORT_LED_MODE, (ledc_channel_t)p);
+    }
+}
+
 /* One LED per port: off = disabled, slow blink = enabled but no data,
  * on = data (output: a source drives it; input: DMX received), fast blink
- * = test pattern / identify */
+ * = test pattern / identify. Identify shows at full brightness. */
 static void port_led_task(void *arg)
 {
     (void)arg;
-    for (int p = 0; p < NPORTS; p++) {
-        if (k_port_led[p] < 0) continue;
-        gpio_reset_pin(k_port_led[p]);
-        gpio_set_direction(k_port_led[p], GPIO_MODE_OUTPUT);
-        gpio_set_level(k_port_led[p], 0);
-    }
     for (uint32_t tick = 0;; tick++) {
         vTaskDelay(pdMS_TO_TICKS(100));
 #if CONFIG_NODE_DMX_TOOLS
@@ -142,10 +214,12 @@ static void port_led_task(void *arg)
         uint8_t tests = 0;
 #endif
         bool ident = identify_any();
+        uint8_t level = config_get()->node_info.led_brightness;
         for (int p = 0; p < NPORTS; p++) {
             if (k_port_led[p] < 0) continue;
             dmx_port_status_t ds;
             bool on = false;
+            bool full = ident || g_app.identify[p];
             if (dmx_handler_get_port_status(p + 1, &ds) == ESP_OK && ds.is_active) {
                 bool data = app_mode_is_input(ds.mode) ? ds.stats.signal_present
                                                    : (g_app.tester || merge_engine_is_output_active(p + 1));
@@ -155,7 +229,7 @@ static void port_led_task(void *arg)
                     on = data || ((tick / 5) & 1); /* solid, or 1 Hz */
                 }
             }
-            gpio_set_level(k_port_led[p], on);
+            port_led_set(p, on, full ? 100 : level);
         }
     }
 }
@@ -193,6 +267,7 @@ static void reset_button_task(void *arg)
         if (!pressed) {
             if (warned) {
                 ESP_LOGI(TAG, "Factory reset cancelled");
+                s_reset_warning = false;
                 led_manager_clear();
                 app_update_indicator();
             }
@@ -205,6 +280,8 @@ static void reset_button_task(void *arg)
             warned = true;
             ESP_LOGW(TAG, "Keep holding BOOT for %d s to factory reset",
                      (RESET_HOLD_MS - RESET_WARN_MS) / 1000);
+            s_reset_warning = true;
+            app_apply_led_brightness();
             led_manager_set_custom((rgb_color_t){255, 0, 0}, LED_BEHAVIOR_FAST_BLINK, 0, 0);
         }
         if (held_ms >= RESET_HOLD_MS) {
@@ -224,6 +301,10 @@ void app_indicator_start_tasks(void)
     xTaskCreate(reset_button_task, "reset_btn", 3072, NULL, 2, NULL);
 #endif
     if (board_has_port_leds()) {
-        xTaskCreate(port_led_task, "port_led", 2560, NULL, 2, NULL);
+        /* Set up here, on the main task. The GPIO setup logs a line, and on
+         * 1.2.1 doing it inside port_led left that task 80 bytes of stack.
+         * The extra 512 bytes cover a LEDC error message, if one ever logs */
+        port_leds_init();
+        xTaskCreate(port_led_task, "port_led", 3072, NULL, 2, NULL);
     }
 }

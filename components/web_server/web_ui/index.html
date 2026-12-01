@@ -679,11 +679,14 @@ td input[type=number] { width: 78px; min-height: 30px; padding: 4px 8px; }
                 </div>
 
                 <div class="card">
-                    <div class="card-head"><h2>Node name</h2></div>
+                    <div class="card-head"><h2>Node</h2></div>
                     <form id="identityForm" onsubmit="return app.saveIdentity(event)">
                         <div class="field"><label>Short name</label><input type="text" name="short_name" maxlength="17" required><small class="help">Shown on consoles (Art-Net short name, sACN source name) and used for the .local address.</small></div>
                         <div class="field"><label>Long name</label><input type="text" name="long_name" maxlength="63"></div>
                         <label class="check"><input type="checkbox" name="allow_ip_prog"><span><strong>Let consoles change the IP address</strong><small>Art-Net ArtIpProg. Turn off to keep the address set here.</small></span></label>
+                        <div class="field" data-feature="leds"><label for="ledBrightness">LED brightness <span id="ledBrightnessVal" style="float:right;font-variant-numeric:tabular-nums;color:var(--text)">100 %</span></label>
+                            <input type="range" id="ledBrightness" name="led_brightness" min="0" max="100" step="5" value="100" oninput="app.showLedBrightness()">
+                            <small class="help">The status LED and the port LEDs. 0 turns them off. Identify and the factory-reset warning still flash at full brightness.</small></div>
                         <div class="btn-row"><button type="submit" class="btn primary">Save</button></div>
                     </form>
                 </div>
@@ -880,7 +883,10 @@ td input[type=number] { width: 78px; min-height: 30px; padding: 4px 8px; }
                 </div>
                 <div class="card">
                     <div class="card-head"><h2>Firmware update</h2></div>
-                    <form id="otaForm" onsubmit="return app.uploadFirmware(event)">
+                    <div class="btn-row"><button type="button" class="btn" id="updCheckBtn" onclick="app.checkUpdate()">Check for updates</button>
+                        <small id="updText">Asks the project's website, over this computer's internet connection.</small></div>
+                    <div id="updBox" class="note section" hidden></div>
+                    <form id="otaForm" class="section" onsubmit="return app.uploadFirmware(event)">
                         <div class="field"><label>Firmware file (.bin)</label><input type="file" name="firmware" accept=".bin" id="firmwareFile">
                             <small class="help">Use the .bin built for this board. Don't switch the node off while it updates.</small></div>
                         <div id="uploadProgress" class="progress" hidden><i id="uploadBar"></i><span id="uploadText">0%</span></div>

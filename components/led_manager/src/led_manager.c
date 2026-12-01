@@ -30,11 +30,36 @@ static bool has_restore_state = false;
 // Rate limiting for pulse
 static int64_t last_pulse_time = 0;
 
+// Brightness 0-100 % and the matching scale (0-65536), applied to every
+// colour in ws2812_set_color(). Written by any task, read by led_task.
+static volatile uint8_t brightness_pct = 100;
+static volatile uint32_t brightness_scale = 65536;
+
+/* @p v scaled by the brightness. A channel that is on stays at least 1 while
+ * the LED is not off, so dim colours don't vanish one channel at a time. */
+static uint8_t dim(uint8_t v, uint32_t scale) {
+    if (v == 0 || scale == 0) return 0;
+    uint32_t out = ((uint32_t)v * scale + 32768) >> 16;
+    return out ? (uint8_t)out : 1;
+}
+
 static void ws2812_set_color(rgb_color_t color) {
     if (led_strip) {
-        led_strip_set_pixel(led_strip, 0, color.r, color.g, color.b);
+        uint32_t s = brightness_scale;
+        led_strip_set_pixel(led_strip, 0, dim(color.r, s), dim(color.g, s), dim(color.b, s));
         led_strip_refresh(led_strip);
     }
+}
+
+void led_manager_set_brightness(uint8_t percent) {
+    if (percent > 100) percent = 100;
+    /* square law: LED light looks roughly like the square root of the drive */
+    brightness_scale = ((uint32_t)percent * percent * 65536u + 5000u) / 10000u;
+    brightness_pct = percent;
+}
+
+uint8_t led_manager_get_brightness(void) {
+    return brightness_pct;
 }
 
 static void led_task(void *pvParameters) {

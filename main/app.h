@@ -171,6 +171,7 @@ void app_record_failsafe_scenes(void);
 
 /* app_indicator.c */
 void app_update_indicator(void);
+void app_apply_led_brightness(void);
 void app_network_state_changed(network_state_t state, void *user_data);
 void app_on_rdm_identify(uint8_t port, bool identify, void *user_data);
 void app_web_identify(uint32_t seconds);

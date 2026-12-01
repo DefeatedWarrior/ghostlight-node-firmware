@@ -83,6 +83,9 @@ with a W5500 and two RS485 transceivers, and other boards can be added. See
 - ✅ **Signal Check** - Every Art-Net / sACN sender the node hears (also on universes no port uses), with packet rate, lost packets and gaps, and plain-language hints: universe off by one, protocol filtered out, preview data, sACN announced but blocked, console on another subnet, weak Wi-Fi
 - ✅ **Other Art-Net Nodes** - Every node, console and gateway that answers an ArtPoll, with its ports and universes; warns about IP address clashes (also with this node) and two inputs sending the same universe
 - ✅ **Firmware OTA Update** - Over-the-air firmware updates. The node refuses firmware built for another board; firmware from before this check goes on over USB with the browser flasher
+- ✅ **Update Check** - System > Firmware update > Check for updates: the browser asks the flasher site for the newest release and installs it in one click (settings are kept). Nothing is sent anywhere until you click
+- ✅ **Wrong-Firmware Guard** - An ESP32-S3 that gets firmware built for more flash than it has (another board's) stops at start-up with a clear message on the USB log and in the browser flasher, instead of restarting over and over
+- ✅ **LED Brightness** - One setting (Network > Node) dims the status LED and the port LEDs, down to off; identify still flashes at full brightness
 - ✅ **Safe Settings** - Each save keeps the previous copy; a damaged settings file falls back to it, and the web UI says so instead of quietly going back to factory settings
 - ✅ **Diagnostics** - Log, crash report, and memory / task-stack headroom (also logged every 30 s, as a warning when low)
 
@@ -154,7 +157,7 @@ file) picked at build time with `tools/build.sh <board>`:
 | Board | Hardware | Flash / PSRAM | Status |
 |---|---|---|---|
 | `esp-node-2rdm` | ESP32-S3 dev board (N16R8) + W5500 + 2 RS485 transceivers | 16 MB / 8 MB | the prototype; runs |
-| `ghostlight-rev1` | [Ghostlight Node](https://github.com/DefeatedWarrior/ghostlight-node) rev1 PCB (ESP32-S3-WROOM-1-N8) | 8 MB / none | builds; not run on a board yet |
+| `ghostlight-rev1` | [Ghostlight Node](https://github.com/DefeatedWarrior/ghostlight-node) rev1 PCB (ESP32-S3-WROOM-1-N8) | 8 MB / none | runs (1.2.1 on a rev1): Ethernet, Wi-Fi, both DMX ports and identify work |
 | `esp32-devkitc` | ESP32 DevKitC (WROOM-32) + W5500 + 2 RS485 transceivers | 4 MB / none | runs (1.2.0 on a DevKitC); DMX ports not checked yet |
 | `esp32s3-devkitc` | ESP32-S3 DevKitC-1 + 2 RS485 transceivers (Wi-Fi only, no W5500) | 8 MB / none | builds; never run on hardware |
 
@@ -205,7 +208,9 @@ shows the address to open its web UI at. No need to join the node's own
 Wi-Fi first.
 
 To update a node that already runs this firmware and keep its settings,
-download `ghostlight-node-<board>-<version>-ota.bin` from the
+click **Check for updates** in the node's web UI (System > Firmware update;
+the computer needs internet access), or download
+`ghostlight-node-<board>-<version>-ota.bin` from the
 [releases page](https://github.com/DefeatedWarrior/ghostlight-node-firmware/releases)
 and upload it in the node's web UI under Firmware Update. Each release also
 has `ghostlight-node-<board>-<version>-full.bin`, the complete image, to

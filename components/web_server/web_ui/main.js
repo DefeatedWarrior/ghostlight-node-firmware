@@ -42,6 +42,11 @@ function ipv4(s) {
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* Update check (System > Firmware update): the flasher site's copy of the
+ * newest release (boards.json + each board's update file) */
+const UPDATE_SITE = 'https://defeatedwarrior.github.io/flasher/ghostlight-node/';
+const RELEASES_URL = 'https://github.com/DefeatedWarrior/ghostlight-node-firmware/releases';
 function setText(id, t) {
     const e = typeof id === 'string' ? $(id) : id;
     if (e && e.textContent !== String(t)) e.textContent = t;
@@ -598,6 +603,7 @@ const app = {
             ethernet: dflt('ethernet', true), sacn: dflt('sacn', true), rdm: dflt('rdm', true),
             scenes: dflt('scenes', true), dmx_tools: dflt('dmx_tools', true), web_log: dflt('web_log', true),
             mdns: dflt('mdns', true), tester: dflt('tester', false),
+            leds: dflt('leds', true),
         };
         this.nports = Math.min(4, Math.max(1, parseInt(info.ports) || 2));
         this.tester = !!(info.tester && info.tester.enabled);
@@ -796,6 +802,8 @@ const app = {
                 f.elements.short_name.value = n.short_name || '';
                 f.elements.long_name.value = n.long_name || '';
                 f.elements.allow_ip_prog.checked = n.allow_ip_prog !== false;
+                f.elements.led_brightness.value = n.led_brightness ?? 100;
+                this.showLedBrightness();
             }
         }
         const mf = $('mergeForm');
@@ -3390,6 +3398,12 @@ const app = {
         return false;
     },
 
+    /** The brightness slider's readout */
+    showLedBrightness() {
+        const v = parseInt($('identityForm').elements.led_brightness.value, 10);
+        setText('ledBrightnessVal', v ? v + ' %' : 'Off');
+    },
+
     async saveIdentity(event) {
         event.preventDefault();
         const f = event.target;
@@ -3398,11 +3412,12 @@ const app = {
             long_name: f.elements.long_name.value.trim().slice(0, 63),
             allow_ip_prog: f.elements.allow_ip_prog.checked,
         };
+        if (this.has('leds')) node.led_brightness = parseInt(f.elements.led_brightness.value, 10);
         if (!node.short_name) { this.toast('Enter a short name', 'error'); return false; }
         try {
             await this.post('/api/config', { node_info: node });
             setText('brandName', node.short_name);
-            this.toast('Node name saved', 'success');
+            this.toast('Saved', 'success');
         } catch (_) { /* toast shown */ }
         return false;
     },
@@ -3456,11 +3471,105 @@ const app = {
         } catch (_) { /* toast shown */ }
     },
 
+    // ------------------------------------------------------------------------
+    // Update check: the browser (not the node) asks the flasher site, which
+    // keeps every board's update file of the newest release next to the
+    // flasher page (GitHub's own downloads can't be fetched from a page).
+    // Only when asked: nothing is sent anywhere until the button is clicked.
+    // ------------------------------------------------------------------------
+
+    /** [major, minor, patch] of "1.2.3" / "v1.2.3-beta", or null */
+    parseVersion(v) {
+        const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v || '').trim());
+        return m ? [+m[1], +m[2], +m[3]] : null;
+    },
+
+    /** >0 when version a is newer than b */
+    compareVersions(a, b) {
+        for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+        return 0;
+    },
+
+    async checkUpdate() {
+        const btn = $('updCheckBtn'), box = $('updBox');
+        const show = (cls, html) => { box.className = 'note section ' + cls; box.innerHTML = html; box.hidden = false; };
+        btn.disabled = true;
+        setText('updText', 'Checking…');
+        this.update = null;
+        try {
+            let rel;
+            try {
+                const r = await fetch(UPDATE_SITE + 'boards.json', { cache: 'no-cache' });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                rel = await r.json();
+            } catch (_) {
+                show('warn', '<strong>Couldn\'t reach the update site.</strong> This computer needs internet access. ' +
+                    'On the node\'s own Wi-Fi it usually has none: join a network with internet, or download the file from the ' +
+                    `<a href="${RELEASES_URL}" target="_blank" rel="noopener">releases page</a> and upload it below.`);
+                return;
+            }
+            const info = this.info || {};
+            const mine = this.parseVersion(info.firmware_version);
+            const latest = this.parseVersion(rel.version);
+            const b = (rel.boards || []).find(x => x.board === info.board_id);
+            const notes = rel.release_url ? ` <a href="${esc(rel.release_url)}" target="_blank" rel="noopener">Release notes</a>` : '';
+            if (!b || !latest) {
+                show('', `No release for this board (${esc(info.board_id || 'unknown')}) on the update site yet.`);
+            } else if (mine && this.compareVersions(latest, mine) <= 0) {
+                show('ok', `<strong>Up to date.</strong> ${esc(rel.version)} is the newest release.${notes}`);
+            } else if (!b.ota_path) {
+                show('info', `<strong>Firmware ${esc(rel.version)} is out</strong> (this node runs ${esc(info.firmware_version || '?')}).${notes}` +
+                    `<br>Download <a href="${esc(RELEASES_URL)}" target="_blank" rel="noopener">${esc(b.ota || 'the update file')}</a> and upload it below.`);
+            } else {
+                this.update = { url: UPDATE_SITE + b.ota_path, version: rel.version, name: b.ota };
+                show('info', `<strong>Firmware ${esc(rel.version)} is out</strong> (this node runs ${esc(info.firmware_version || '?')}).${notes}` +
+                    '<div class="btn-row"><button type="button" class="btn primary" id="updInstallBtn" onclick="app.installUpdate()">Download and install</button>' +
+                    '<small>The node keeps its settings.</small></div>');
+            }
+        } finally {
+            btn.disabled = false;
+            setText('updText', 'Asks the project\'s website, over this computer\'s internet connection.');
+        }
+    },
+
+    async installUpdate() {
+        const u = this.update;
+        if (!u) return;
+        if (!confirm(`Install firmware ${u.version}?\n\nThis browser downloads the update and sends it to the node, ` +
+            'which then restarts with its settings kept. Don\'t switch the node off meanwhile.')) return;
+        const btn = $('updInstallBtn');
+        if (btn) btn.disabled = true;
+        const box = $('uploadProgress'), bar = $('uploadBar'), txt = $('uploadText');
+        box.hidden = false;
+        bar.style.width = '0%';
+        txt.textContent = 'Downloading…';
+        let blob;
+        try {
+            const r = await fetch(u.url, { cache: 'no-cache' });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            blob = await r.blob();
+            if (blob.size < 65536) throw new Error('the file is too small');
+        } catch (e) {
+            this.toast('Couldn\'t download the update: ' + e.message, 'error');
+            box.hidden = true;
+            if (btn) btn.disabled = false;
+            return;
+        }
+        await this.sendFirmware(blob);
+        if (btn) btn.disabled = false;
+    },
+
     async uploadFirmware(event) {
         event.preventDefault();
         const file = $('firmwareFile').files[0];
         if (!file) { this.toast('Choose a firmware file first', 'error'); return false; }
         if (!file.name.endsWith('.bin')) { this.toast('Choose a .bin file', 'error'); return false; }
+        await this.sendFirmware(file);
+        return false;
+    },
+
+    /** Send a firmware image (File or Blob) to the node, with progress */
+    async sendFirmware(file) {
         const box = $('uploadProgress'), bar = $('uploadBar'), txt = $('uploadText');
         box.hidden = false;
         bar.style.width = '0%';
@@ -3496,7 +3605,6 @@ const app = {
             this.toast('Firmware update failed: ' + e.message, 'error');
             box.hidden = true;
         }
-        return false;
     },
 
     async downloadBackup() {

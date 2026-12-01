@@ -131,6 +131,7 @@ void app_apply_config(void)
      * may change the settings meanwhile (they ask for another apply) */
     config_t *snap = config_snapshot();
     config_t *c = snap ? snap : config_get();   /* out of memory: the live ones */
+    app_apply_led_brightness();
     /* The self-test owns the port hardware until it finishes (it asks
      * for a full re-apply afterwards) */
     bool hw_locked = app_selftest_running();

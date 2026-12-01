@@ -235,6 +235,7 @@ typedef struct {
         char long_name[64];
         uint8_t sacn_priority;        // priority of sACN this node transmits (DMX input)
         bool allow_ip_prog;           // consoles may change the IP address (ArtIpProg)
+        uint8_t led_brightness;       // status + port LEDs, 0 (off) - 100 %; identify is always full
     } node_info;
 
     /* DMX tester mode. "enabled" is read at start-up only: changing it

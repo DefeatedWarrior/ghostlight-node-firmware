@@ -153,6 +153,15 @@ static esp_err_t api_ports_status_handler(httpd_req_t *req);
 static esp_err_t api_port_config_get_handler(httpd_req_t *req);
 static esp_err_t api_port_blackout_handler(httpd_req_t *req);
 static esp_err_t api_port_dmx_handler(httpd_req_t *req);
+/* A status LED or any port LED: the LED brightness setting applies */
+static bool web_board_has_leds(void)
+{
+    static const int8_t port_leds[BOARD_DMX_PORTS] = BOARD_PORT_LED_GPIO;
+    bool any = BOARD_STATUS_LED_GPIO >= 0;
+    for (int i = 0; i < BOARD_DMX_PORTS; i++) any |= port_leds[i] >= 0;
+    return any;
+}
+
 static esp_err_t api_system_info_handler(httpd_req_t *req);
 static esp_err_t api_system_stats_handler(httpd_req_t *req);
 static esp_err_t api_system_restart_handler(httpd_req_t *req);
@@ -1284,6 +1293,7 @@ static esp_err_t api_system_info_handler(httpd_req_t *req)
         cJSON_AddBoolToObject(feat, "web_log", WEB_HAS(CONFIG_NODE_WEB_LOG));
         cJSON_AddBoolToObject(feat, "mdns", WEB_HAS(CONFIG_NODE_MDNS));
         cJSON_AddBoolToObject(feat, "tester", WEB_HAS(CONFIG_NODE_TESTER));
+        cJSON_AddBoolToObject(feat, "leds", web_board_has_leds());
     }
     cJSON *tst = cJSON_AddObjectToObject(json, "tester");
     if (tst) {

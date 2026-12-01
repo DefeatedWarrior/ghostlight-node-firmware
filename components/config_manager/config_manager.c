@@ -187,6 +187,7 @@ static void config_set_defaults_into(config_t *c)
              "ESP-NODE-2RDM Art-Net/sACN to DMX512/RDM Node");
     c->node_info.sacn_priority = 100;
     c->node_info.allow_ip_prog = true;
+    c->node_info.led_brightness = 100;
 
     /* Tester: odd ports send, even ports receive, so a cable from port 1
      * to port 2 is a loopback test straight away */
@@ -522,6 +523,7 @@ bool config_sanitize(config_t *c)
     }
 #endif
     CLAMP_FIELD(c->node_info.sacn_priority, 0, 200, 100);
+    CLAMP_FIELD(c->node_info.led_brightness, 0, 100, 100);
 
     if (c->node_info.short_name[0] == '\0') {
         default_names(NULL, 0, c->node_info.short_name, sizeof(c->node_info.short_name));
@@ -958,6 +960,7 @@ static esp_err_t to_json(char **json_str)
         cJSON_AddStringToObject(node_info, "long_name", g_config.node_info.long_name);
         cJSON_AddNumberToObject(node_info, "sacn_priority", g_config.node_info.sacn_priority);
         cJSON_AddBoolToObject(node_info, "allow_ip_prog", g_config.node_info.allow_ip_prog);
+        cJSON_AddNumberToObject(node_info, "led_brightness", g_config.node_info.led_brightness);
     }
 
     cJSON *tester = cJSON_AddObjectToObject(root, "tester");
@@ -1227,6 +1230,7 @@ static esp_err_t parse_json(const char *json_str, bool from_file)
         json_get_str(node_info, "long_name", c->node_info.long_name, sizeof(c->node_info.long_name));
         if (json_get_int(node_info, "sacn_priority", 0, 200, &v)) c->node_info.sacn_priority = v;
         json_get_bool(node_info, "allow_ip_prog", &c->node_info.allow_ip_prog);
+        if (json_get_int(node_info, "led_brightness", 0, 100, &v)) c->node_info.led_brightness = v;
     }
 
     const cJSON *tester = cJSON_GetObjectItemCaseSensitive(root, "tester");
@@ -1375,6 +1379,7 @@ static cJSON *public_json(const config_t *c)
     cJSON_AddStringToObject(node, "long_name", c->node_info.long_name);
     cJSON_AddNumberToObject(node, "sacn_priority", c->node_info.sacn_priority);
     cJSON_AddBoolToObject(node, "allow_ip_prog", c->node_info.allow_ip_prog);
+    cJSON_AddNumberToObject(node, "led_brightness", c->node_info.led_brightness);
 
     cJSON *net = cJSON_AddObjectToObject(json, "network");
     cJSON_AddNumberToObject(net, "mode", c->network.mode);

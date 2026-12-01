@@ -108,6 +108,20 @@ esp_err_t led_manager_pulse(void);
  * @return esp_err_t ESP_OK on success
  */
 esp_err_t led_manager_clear(void);
+
+/**
+ * @brief Set the status LED brightness
+ *
+ * Scales every colour the LED shows, on a perceptual curve so that 50 %
+ * looks about half as bright. Takes effect at once; it is not stored here.
+ *
+ * @param percent 0 (off) to 100 (full); larger values count as 100
+ */
+void led_manager_set_brightness(uint8_t percent);
+
+/** @brief The brightness set by led_manager_set_brightness() (default 100) */
+uint8_t led_manager_get_brightness(void);
+
 #ifdef __cplusplus
 }
 #endif

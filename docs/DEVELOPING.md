@@ -53,7 +53,7 @@ link (ESP-IDF's own `__DATE__` only changes on a clean build).
 | Board (`tools/build.sh …`) | Chip | Flash / PSRAM | Partition table | Pin header | Status |
 |---|---|---|---|---|---|
 | `esp-node-2rdm` | ESP32-S3 | 16 MB / 8 MB octal | `partitions_16mb.csv` | `boards/esp_node_2rdm.h` | prototype, in use |
-| `ghostlight-rev1` | ESP32-S3 (WROOM-1-N8) | 8 MB / none | `partitions_8mb.csv` | `boards/ghostlight_rev1.h` | PCB in [ghostlight-node](https://github.com/DefeatedWarrior/ghostlight-node), not run yet |
+| `ghostlight-rev1` | ESP32-S3 (WROOM-1-N8) | 8 MB / none | `partitions_8mb.csv` | `boards/ghostlight_rev1.h` | PCB in [ghostlight-node](https://github.com/DefeatedWarrior/ghostlight-node); runs: 1.2.1 on a rev1, with Ethernet, Wi-Fi, both DMX ports and identify working |
 | `esp32-devkitc` | ESP32 (WROOM-32) | 4 MB / none | `partitions_4mb.csv` | `boards/esp32_devkitc.h` | runs: the 1.2.0 release on a DevKitC boots and answers Art-Net; DMX ports not checked |
 | `esp32s3-devkitc` | ESP32-S3 (DevKitC-1) | 8 MB / none | `partitions_8mb.csv` | `boards/esp32s3_devkitc.h` | Wi-Fi only (no W5500), builds, **never run on hardware** |
 
@@ -131,6 +131,8 @@ main/                 the application: wires the components together
   app_scenes.c        power-on scenes, ArtAddress failsafe record
   app_indicator.c     status LED, port LEDs, factory-reset button
   Kconfig.projbuild   board choice and feature switches
+bootloader_components/
+  board_guard         bootloader hook: stop with a message on another board's firmware
 components/
   board               board.h: picks the pin header for the selected board
   config_manager      settings (JSON in LittleFS), defaults, sanitising
@@ -378,6 +380,48 @@ ID. An image without the marker (firmware from before the check, or not
 this firmware) is refused at the end. Nothing is written to the boot
 partition in either case. Install those over USB with the browser flasher.
 
+## Update check (web UI)
+
+System > Firmware update > Check for updates runs in the browser, not on the
+node (an HTTPS download would cost the node RAM it doesn't have on boards
+without PSRAM). `main.js` fetches `boards.json` from the flasher site
+(`UPDATE_SITE`, GitHub Pages, which sends `Access-Control-Allow-Origin: *`),
+finds this node's `board_id`, compares the release's version with
+`firmware_version`, and on Install fetches the board's `ota_path` from the
+same site and posts it to `/api/system/firmware-upload` like a chosen file
+(so the board-tag check above applies). The site's `ghostlight-firmware.yml`
+workflow copies each release's `*-ota.bin` files next to the full images;
+GitHub's own release downloads can't be fetched from a page (no CORS).
+Nothing is requested until the button is clicked.
+
+## Wrong-firmware guard (bootloader)
+
+`bootloader_components/board_guard` is built into the 2nd stage bootloader
+(ESP-IDF picks up every component in `bootloader_components/`). Its
+`bootloader_after_init()` hook compares the flash size in the image header
+with the size in the chip's JEDEC ID. When the chip is smaller (another
+board's firmware: the N16R8 prototype's 16 MB image on an 8 MB rev1),
+ESP-IDF's app startup would fail an assert and the board would restart over
+and over with no explanation. The hook stops there instead. It turns the RTC
+watchdog off and prints the problem every 3 s, plus a
+`#GL! {"error":"wrong_firmware","firmware_flash_mb":16,"chip_flash_mb":8}`
+line that the browser flasher's USB setup shows as "Wrong firmware on this
+board". Download mode still works, so installing the right firmware fixes
+it. ESP32-S3 only: the original ESP32's bootloader is within 2 KB of its
+0x7000 limit, and its 4 MB image is the smallest anyway. A missing PSRAM is
+not caught: allowing it (`CONFIG_SPIRAM_IGNORE_NOTFOUND`) would move the
+prototype's Wi-Fi and lwIP buffers out of PSRAM.
+
+## LED brightness
+
+`node_info.led_brightness` (0-100, default 100) dims the status LED
+(`led_manager_set_brightness()`, applied in `ws2812_set_color()`) and the
+port LEDs (LEDC PWM, timer 1, channels 0..ports-1, in `app_indicator.c`).
+Both use a square law, so 50 % looks about half as bright. Identify (web,
+Art-Net locate, RDM) and the factory-reset warning always show at full
+brightness (`app_apply_led_brightness()`). The web UI shows the slider when
+`features.leds` is set (the board has a status LED or port LEDs).
+
 ## Memory and task stacks
 
 `GET /api/diag/health` (System page, Memory card):
@@ -598,7 +642,7 @@ with a lost address or admin password back. One command per line, JSON after
 
 ```
 #GL {"id":1,"cmd":"info"}
-#GL> {"ok":true,"firmware_version":"1.2.1","board":"Ghostlight Node rev1",...,"id":1}
+#GL> {"ok":true,"firmware_version":"1.2.2","board":"Ghostlight Node rev1",...,"id":1}
 #GL {"id":2,"cmd":"set","config":{"node_info":{"short_name":"Stage Left"}}}
 #GL> {"ok":true,"restart_needed":false,"id":2}
 ```
