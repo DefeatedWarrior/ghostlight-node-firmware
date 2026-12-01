@@ -79,11 +79,12 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
         dmx_uart_clear_interrupt(dmx_num, DMX_INTR_RX_ALL);
         continue;
       }
+      taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      driver->dmx.line_rx_timestamp = now;  // WIFIDMX: dmx_line_heard()
       if (driver->is_controller) {
-        taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
         driver->dmx.last_rx_timestamp = now;  // WIFIDMX: see service.h
-        taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
       }
+      taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
 
       // Read data into the DMX buffer if there is enough space
       int dmx_head;

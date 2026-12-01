@@ -170,6 +170,9 @@ typedef struct dmx_driver_t {
     packet waits until the line has been quiet long enough after it (upstream
     timed only from the end of the request: esp_dmx issue 177). */
     int64_t last_rx_timestamp;
+    /* WIFIDMX: when anything at all was last heard while this port wasn't
+    sending, controller or not (dmx_line_heard()) */
+    int64_t line_rx_timestamp;
     /* WIFIDMX: when the packet being sent was started, so dmx_wait_sent() can
     tell one that will never finish. */
     int64_t send_start_timestamp;

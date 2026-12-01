@@ -240,6 +240,32 @@ size_t dmx_read_received(dmx_port_t dmx_num, void *destination, size_t size,
                          uint32_t *seq);
 
 /**
+ * @brief WIFIDMX: lets go of the line. The transceiver goes back to receive,
+ * as it does to wait for an RDM response, once the packet being sent (if
+ * any) has left. The next dmx_write() or dmx_send() drives the line again.
+ * Meanwhile the port hears the line like an input (dmx_line_heard()).
+ *
+ * @param dmx_num The DMX port number.
+ * @param wait_ticks How long to wait for the driver and for a packet being
+ * sent to finish.
+ * @return true if the line is released, false if the driver stayed busy.
+ */
+bool dmx_release_line(dmx_port_t dmx_num, TickType_t wait_ticks);
+
+/**
+ * @brief WIFIDMX: what the port has heard on the line while it wasn't
+ * sending: a count of level packets (NULL start code: only a controller
+ * sends those), whole or cut short by the next break, and when anything at
+ * all (bytes, a break) last arrived.
+ *
+ * @param dmx_num The DMX port number.
+ * @param[out] frames The level packet count (the seq of dmx_read_received()).
+ * @param[out] last_rx_us When something last arrived, in microseconds since
+ * boot (0: never). May be NULL.
+ */
+void dmx_line_heard(dmx_port_t dmx_num, uint32_t *frames, int64_t *last_rx_us);
+
+/**
  * @brief Reads a single slot of DMX data.
  *
  * @param dmx_num The DMX port number.

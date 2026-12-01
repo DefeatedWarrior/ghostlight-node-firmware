@@ -7,7 +7,11 @@
  *                                      and the channels that changed in the last second
  *   POST /api/tester/mode              {"enabled":true} saves and restarts the node
  *   POST /api/tester/port              {"port":1,"role":"send","rate_hz":44,"break_us":176,
- *                                       "mab_us":12,"slots":512} (any subset; applies live)
+ *                                       "mab_us":12,"slots":512,"watch":true,"rdm":false}
+ *                                      (any subset; applies live). watch: check the line
+ *                                      while sending too; rdm: RDM on a pass-through port
+ *   POST /api/tester/line              {"port":1}: a port that found its line busy listens
+ *                                      again, and sends if it is free now
  *   POST /api/tester/levels            {"port":1,"start":1,"values":[255,0,...]} or
  *                                      {"port":1,"first":1,"last":512,"value":0}
  *   POST /api/tester/reset             {"port":2} (0 = every port): statistics start again
@@ -129,6 +133,18 @@ static esp_err_t tester_get(httpd_req_t *req)
         cJSON_AddNumberToObject(o, "break_us", t->break_us);
         cJSON_AddNumberToObject(o, "mab_us", t->mab_us);
         cJSON_AddNumberToObject(o, "slots", t->slots);
+        cJSON_AddBoolToObject(o, "watch", t->watch);
+        cJSON_AddBoolToObject(o, "rdm", t->rdm);
+
+        dmx_line_status_t ls;
+        if (config_tester_port_sends(c, p) && dmx_handler_get_line_status(p, &ls) == ESP_OK) {
+            static const char *const k_line[] = {"unchecked", "listening", "sending", "busy"};
+            cJSON *j = cJSON_AddObjectToObject(o, "line");
+            cJSON_AddStringToObject(j, "state", (unsigned)ls.state < 4 ? k_line[ls.state] : "unchecked");
+            cJSON_AddNumberToObject(j, "for_ms", ls.for_ms);
+            cJSON_AddNumberToObject(j, "heard_frames", ls.heard_frames);
+            if (ls.heard_frames) cJSON_AddNumberToObject(j, "heard_ago_ms", ls.heard_ago_ms);
+        }
 
         dmx_port_status_t st;
         if (dmx_handler_get_port_status(p, &st) == ESP_OK) {
@@ -313,6 +329,23 @@ static esp_err_t port_post(httpd_req_t *req)
             return ESP_OK;
         }
     }
+    /* booleans: -1 not given */
+    const cJSON *jw = cJSON_GetObjectItemCaseSensitive(body, "watch");
+    const cJSON *jrdm = cJSON_GetObjectItemCaseSensitive(body, "rdm");
+    if ((jw && !cJSON_IsBool(jw)) || (jrdm && !cJSON_IsBool(jrdm))) {
+        cJSON_Delete(body);
+        web_send_error(req, 400, "watch and rdm must be true or false");
+        return ESP_OK;
+    }
+    int watch = jw ? cJSON_IsTrue(jw) : -1;
+    int rdm = jrdm ? cJSON_IsTrue(jrdm) : -1;
+#if !CONFIG_NODE_RDM
+    if (rdm == 1) {
+        cJSON_Delete(body);
+        web_send_error(req, 400, "This firmware is built without RDM");
+        return ESP_OK;
+    }
+#endif
     int rate = -1, brk = -1, mab = -1, slots = -1, v;
     if (get_int(body, "rate_hz", CONFIG_DMX_RATE_MIN, CONFIG_DMX_RATE_MAX, &v)) rate = v;
     if (get_int(body, "break_us", CONFIG_DMX_BREAK_MIN, CONFIG_DMX_BREAK_MAX, &v)) brk = v;
@@ -327,6 +360,8 @@ static esp_err_t port_post(httpd_req_t *req)
     if (brk >= 0) t->break_us = brk;
     if (mab >= 0) t->mab_us = mab;
     if (slots >= 0) t->slots = slots;
+    if (watch >= 0) t->watch = watch;
+    if (rdm >= 0) t->rdm = rdm;
     config_unlock();
     if (config_save() != ESP_OK) {
         web_send_error(req, 500, "Failed to save the setting");
@@ -522,6 +557,29 @@ static esp_err_t log_post(httpd_req_t *req)
 }
 
 // ============================================================================
+// POST /api/tester/line
+// ============================================================================
+
+static esp_err_t line_post(httpd_req_t *req)
+{
+    if (!tester_ready(req)) return ESP_OK;
+    cJSON *body = web_read_json(req);
+    if (!body) return ESP_OK;
+    int port = body_port(body);
+    cJSON_Delete(body);
+    if (port < 1 || port > CONFIG_DMX_PORTS) {
+        web_send_error(req, 400, "port 1..N required");
+        return ESP_OK;
+    }
+    if (dmx_handler_line_recheck((uint8_t)port) != ESP_OK) {
+        web_send_error(req, 409, "That port isn't sending right now");
+        return ESP_OK;
+    }
+    send_status_ok(req);
+    return ESP_OK;
+}
+
+// ============================================================================
 // Registration
 // ============================================================================
 
@@ -536,6 +594,7 @@ void web_tester_register(httpd_handle_t server)
         { .uri = "/api/tester/reset",     .method = HTTP_POST, .handler = reset_post },
         { .uri = "/api/tester/log",       .method = HTTP_GET,  .handler = log_get },
         { .uri = "/api/tester/log",       .method = HTTP_POST, .handler = log_post },
+        { .uri = "/api/tester/line",      .method = HTTP_POST, .handler = line_post },
     };
     _Static_assert(sizeof(routes) / sizeof(routes[0]) == WEB_TESTER_ROUTES, "update WEB_TESTER_ROUTES");
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

@@ -183,6 +183,7 @@ bool dmx_driver_install(dmx_port_t dmx_num, const dmx_config_t *config,
   driver->dmx.rx_short_len = 0;
   driver->dmx.rx_err_head = 0;
   driver->dmx.last_rx_timestamp = 0;  // WIFIDMX: see service.h
+  driver->dmx.line_rx_timestamp = 0;  // WIFIDMX: see dmx_line_heard()
   driver->dmx.send_start_timestamp = 0;
   driver->dmx.last_request_pid = 0;
   driver->dmx.last_request_pid_repeats = 0;

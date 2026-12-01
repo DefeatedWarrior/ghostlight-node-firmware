@@ -793,6 +793,72 @@ static void test_tester_sniff_and_thru(void)
     free(text);
 }
 
+static void test_tester_watch_and_thru_rdm(void)
+{
+    /* defaults: keep checking the line while sending; a pass-through only
+     * passes levels on */
+    for (int p = 0; p < CONFIG_DMX_PORTS; p++) {
+        CHECK(cfg->tester.ports[p].watch);
+        CHECK(!cfg->tester.ports[p].rdm);
+    }
+    CHECK_EQ(config_from_json("{\"tester\":{\"ports\":[{\"role\":\"thru\",\"rdm\":true,\"watch\":false},"
+                              "{\"role\":\"receive\"}]}}"), ESP_OK);
+    CHECK(!cfg->tester.ports[0].watch);
+    CHECK(cfg->tester.ports[0].rdm);
+    CHECK(cfg->tester.ports[1].watch);              /* untouched */
+    CHECK(!cfg->tester.ports[1].rdm);
+    CHECK(!config_sanitize(cfg));
+
+    /* a pass-through with RDM: an RDM controller whose levels come from the
+     * other port */
+    port_config_t t;
+    config_tester_port_settings(cfg, 1, &t);
+    CHECK_EQ(t.mode, DMX_MODE_RDM_MASTER);
+    CHECK(t.rdm_enabled);
+    CHECK_EQ(config_tester_thru_source(cfg, 1), 2);
+    /* rdm means nothing for the other jobs */
+    cfg->tester.ports[0].role = TESTER_ROLE_SEND;
+    config_tester_port_settings(cfg, 1, &t);
+    CHECK_EQ(t.mode, DMX_MODE_OUTPUT);
+    CHECK(!t.rdm_enabled);
+    cfg->tester.ports[0].role = TESTER_ROLE_SNIFF;
+    config_tester_port_settings(cfg, 1, &t);
+    CHECK_EQ(t.mode, DMX_MODE_INPUT);
+    CHECK(!t.rdm_enabled);
+
+    /* the jobs that send, and so check the line first */
+    static const struct { uint8_t role; bool sends; } k[] = {
+        { TESTER_ROLE_OFF, false }, { TESTER_ROLE_SEND, true }, { TESTER_ROLE_RECEIVE, false },
+        { TESTER_ROLE_RDM, true }, { TESTER_ROLE_SNIFF, false }, { TESTER_ROLE_THRU, true },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        cfg->tester.ports[0].role = k[i].role;
+        CHECK_EQ(config_tester_port_sends(cfg, 1), k[i].sends);
+    }
+    CHECK(!config_tester_port_sends(cfg, 0));
+    CHECK(!config_tester_port_sends(cfg, CONFIG_DMX_PORTS + 1));
+
+    /* 0 / 1 count as booleans, like every other switch; text is ignored */
+    cfg->tester.ports[0].role = TESTER_ROLE_THRU;
+    CHECK_EQ(config_from_json("{\"tester\":{\"ports\":[{\"watch\":1,\"rdm\":\"no\"}]}}"), ESP_OK);
+    CHECK(cfg->tester.ports[0].watch);
+    CHECK(cfg->tester.ports[0].rdm);
+    CHECK_EQ(config_from_json("{\"tester\":{\"ports\":[{\"watch\":0}]}}"), ESP_OK);
+    CHECK(!cfg->tester.ports[0].watch);
+
+    /* saved and read back */
+    char *text = NULL;
+    CHECK_EQ(config_to_json(&text), ESP_OK);
+    CHECK(text != NULL && strstr(text, "\"watch\":false") != NULL && strstr(text, "\"rdm\":true") != NULL);
+    free(text);
+    CHECK_EQ(config_save(), ESP_OK);
+    config_init();
+    CHECK_EQ(config_load(), ESP_OK);
+    CHECK(!cfg->tester.ports[0].watch);
+    CHECK(cfg->tester.ports[0].rdm);
+    CHECK(cfg->tester.ports[1].watch);
+}
+
 static void test_port_loss_and_delta(void)
 {
     CHECK_EQ(cfg->ports[0].loss_behavior, LOSS_AS_NODE);   /* defaults */
@@ -880,7 +946,7 @@ static void test_worst_case_config_fits(void)
     free(json);
     cJSON *port = config_port_to_json(&cfg->ports[0]);
     char *pj = cJSON_PrintUnformatted(port);
-    size_t per_port = strlen(pj) + 16 + 100;   /* "portN": and a tester port */
+    size_t per_port = strlen(pj) + 16 + 120;   /* "portN": and a tester port */
     free(pj);
     cJSON_Delete(port);
     size_t four = len + (4 - CONFIG_DMX_PORTS) * per_port;
@@ -1295,6 +1361,7 @@ int main(void)
     RUN(test_from_json_clamps_numbers);
     RUN(test_port_loss_and_delta);
     RUN(test_tester_sniff_and_thru);
+    RUN(test_tester_watch_and_thru_rdm);
     RUN(test_led_brightness);
     RUN(test_bias_board);
     RUN(test_bias_default_and_old_config);

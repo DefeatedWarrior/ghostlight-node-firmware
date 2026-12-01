@@ -9,12 +9,17 @@ every 45 s), Art-Net sources on the outputs, RDM fixtures and a log.
 
     python3 tools/ui_mock.py                 # node mode, http://localhost:8090/
     python3 tools/ui_mock.py --tester        # start in DMX tester mode
+    python3 tools/ui_mock.py --tester --console 1   # another controller already on port 1's line
     python3 tools/ui_mock.py --no-ethernet --ports 4 --off rdm,scenes
     python3 tools/ui_mock.py --setup         # first-run setup screen
     python3 tools/ui_mock.py --no-login      # sign-in turned off
 
 Switching modes, restarting and factory reset take the mock "down" for a
 few seconds like the real node. No sign-in is asked for. Standard library only.
+
+Mock only: POST /api/mock/console {"port":1,"on":true} plugs another
+controller into a port's line (or unplugs it) while the mock runs, for the
+tester's line check.
 """
 import argparse
 import base64
@@ -48,6 +53,8 @@ ap.add_argument('--safe-mode', action='store_true', help='start in safe mode (bo
 ap.add_argument('--no-login', action='store_true', help='sign-in turned off (setup done without a password)')
 ap.add_argument('--signal', default='good', choices=['good', 'offbyone', 'nothing', 'filtered', 'lossy', 'multicast', 'clash'],
                 help='what the signal check hears (default: good)')
+ap.add_argument('--console', default='', help='comma-separated ports whose line another controller already drives '
+                '(the tester\'s line check finds it); POST /api/mock/console {"port":1,"on":true} changes it')
 ap.add_argument('--root', default=ROOT, help='folder with index.html and main.js (default: the firmware\'s web_ui)')
 args = ap.parse_args()
 ROOT = args.root
@@ -89,7 +96,8 @@ def default_config():
         'merge': {'timeout_seconds': 3, 'loss_behavior': 0},
         'node_info': {'short_name': 'Stage Left', 'long_name': 'Stage left DMX node', 'sacn_priority': 100, 'allow_ip_prog': True, 'led_brightness': 100},
         'tester': {'enabled': args.tester, 'ports': [
-            {'role': 'send' if n % 2 == 1 else 'receive', 'rate_hz': 44, 'break_us': 176, 'mab_us': 12, 'slots': 512}
+            {'role': 'send' if n % 2 == 1 else 'receive', 'rate_hz': 44, 'break_us': 176, 'mab_us': 12, 'slots': 512,
+             'watch': True, 'rdm': False}
             for n in range(1, NP + 1)]},
     }
     if FEAT['ethernet']:
@@ -121,6 +129,8 @@ S = {
     'tests': {},                     # port -> test dict
     'rx': [new_rx() for _ in range(NP)],
     'thru': [{'in': 0, 'out': 0, 'replaced': 0} for _ in range(NP)],
+    'line': [None] * NP,           # the tester's line check per port (line_restart())
+    'console': {int(x) for x in args.console.split(',') if x.strip()},   # ports with another controller on the line
     'snlog': [None] * NP,          # sniffer packet log per port (sniff_*)
     'an': [new_an() for _ in range(NP)],
     'signal': [False] * NP,
@@ -159,6 +169,8 @@ def boot():
         S['frames_sent'] = [0] * NP
         S['tester_levels'] = [bytearray(512) for _ in range(NP)]
         S['log'] = ''
+        for n in range(1, NP + 1):
+            line_restart(n)
     log('I', 'main', 'ESP-NODE mock starting')
     log('I', 'main', 'DMX tester mode: web UI only' if S['tester'] else 'Art-Net / sACN node')
     log('W', 'net', 'Ethernet: no cable' if FEAT['ethernet'] else 'Ethernet not built in')
@@ -178,6 +190,8 @@ def port_role(n):
 def port_mode(n):
     """dmx_mode_t the port runs with now"""
     if S['tester']:
+        if port_role(n) == 'thru' and S['config']['tester']['ports'][n - 1].get('rdm') and FEAT['rdm']:
+            return 3                # a pass-through that is an RDM controller too
         return {'off': 0, 'send': 1, 'receive': 2, 'rdm': 3, 'sniff': 2, 'thru': 1}[port_role(n)]
     m = S['config'][f'port{n}']['mode']
     return m if FEAT['rdm'] or m < 3 else 1
@@ -185,6 +199,66 @@ def port_mode(n):
 
 def is_input(n):
     return port_mode(n) in (2, 4)
+
+
+# ---- The line check (tester ports that send) ---------------------------------
+# As dmx_handler: listen 1.2 s first; busy if another controller is heard
+# (then stay off until "check again"); while sending, a look every 2 s if
+# "watch" is on.
+
+def new_line(state):
+    now = time.time()
+    return {'state': state, 'since': now, 'heard': 0, 'heard_at': 0, 'peek': now}
+
+
+def line_checked(n):
+    return S['tester'] and port_role(n) in ('send', 'rdm', 'thru')
+
+
+def line_restart(n):
+    """the port (re)starts: a tester port that sends listens first"""
+    S['line'][n - 1] = new_line('listening' if line_checked(n) else 'unchecked')
+
+
+def line_set(n, state):
+    ln = S['line'][n - 1]
+    if ln['state'] == state:
+        return
+    ln['state'] = state
+    ln['since'] = time.time()
+    if state == 'sending':
+        log('I', 'dmx', f'Port {n}: the line is free, sending')
+    elif state == 'busy':
+        log('W', 'dmx', f'Port {n}: another controller is sending on this line: not sending')
+
+
+def line_free(n):
+    return S['line'][n - 1]['state'] in ('unchecked', 'sending')
+
+
+def line_step(n, now):
+    """one frame slot of a sending port; True if it may send"""
+    if not line_checked(n):
+        return True
+    ln = S['line'][n - 1]
+    other = n in S['console']
+    if other and ln['state'] != 'sending':
+        ln['heard'] += 1
+        ln['heard_at'] = now
+    if ln['state'] == 'listening':
+        if other:
+            line_set(n, 'busy')
+        elif now - ln['since'] >= 1.2:
+            line_set(n, 'sending')
+            ln['peek'] = now
+    elif ln['state'] == 'sending' and S['config']['tester']['ports'][n - 1].get('watch', True) \
+            and now - ln['peek'] >= 2:
+        ln['peek'] = now
+        if other:
+            ln['heard'] += 1
+            ln['heard_at'] = now
+            line_set(n, 'busy')
+    return ln['state'] == 'sending'
 
 
 def thru_source(n):
@@ -293,6 +367,9 @@ def sim():
                     if S['tester']:
                         rx_frame(rx, frame, now)
                 else:
+                    if not line_step(n, now):
+                        S['signal'][i] = False
+                        continue            # listening, or another controller has the line
                     test = S['tests'].get(n)
                     if test:
                         frame = test_frame(test, t)
@@ -630,6 +707,11 @@ def tester_json():
         if S['tester'] and t['role'] == 'thru':
             o['thru_from'] = thru_source(n)
             o['thru'] = dict(S['thru'][i])
+        if line_checked(n):
+            ln, now = S['line'][i], time.time()
+            o['line'] = {'state': ln['state'], 'for_ms': int((now - ln['since']) * 1000), 'heard_frames': ln['heard']}
+            if ln['heard']:
+                o['line']['heard_ago_ms'] = int((now - ln['heard_at']) * 1000)
         ports.append(o)
     return {'available': FEAT['tester'], 'enabled': S['tester'], 'next_boot': bool(S['config']['tester']['enabled']),
             'hist_edges_ms': HIST_EDGES_MS, 'ports': ports}
@@ -1002,15 +1084,22 @@ class H(SimpleHTTPRequestHandler):
             # As the node: starts it, answers at once, and the page follows
             # rdm_discovering in /api/ports/status
             S['rdm'] = []
-            started = []
+            started, busy = [], []
             for n in range(1, NP + 1):
                 if port_mode(n) == 3 or (not S['tester'] and port_mode(n) == 1 and cfg[f'port{n}']['rdm_enabled']):
+                    if not line_free(n):
+                        busy.append(n)      # another controller on the line (the node waits 2 s for a check first)
+                        continue
                     S['rdm'] += rdm_devices_for(n)
                     started.append(n)
-            S['rdm_until'] = time.time() + 2.5
-            return {'started': started}
+            if started:
+                S['rdm_until'] = time.time() + 2.5
+            return {'started': started, 'busy': busy}
         if p == '/api/rdm/devices':
             return S['rdm']
+        if p in ('/api/rdm/address', '/api/rdm/identify') and S['tester'] and \
+                1 <= int(b.get('port', 0) or 0) <= NP and not line_free(int(b['port'])):
+            raise Err(409, "Another controller is sending on this port's line: RDM would only collide with it")
         if p == '/api/rdm/address':
             for d in S['rdm']:
                 if d['uid'] == b.get('uid'):
@@ -1074,6 +1163,16 @@ class H(SimpleHTTPRequestHandler):
             if not 1 <= n <= NP:
                 raise Err(400, 'Invalid port')
             t = cfg['tester']['ports'][n - 1]
+            for k in ('watch', 'rdm'):
+                if k in b and not isinstance(b[k], bool):
+                    raise Err(400, 'watch and rdm must be true or false')
+            if b.get('rdm') is True and not FEAT['rdm']:
+                raise Err(400, 'This firmware is built without RDM')
+            was_mode = port_mode(n)
+            if 'watch' in b:
+                t['watch'] = b['watch']
+            if 'rdm' in b:
+                t['rdm'] = b['rdm']
             if 'role' in b:
                 if b['role'] not in ROLES or (b['role'] == 'rdm' and not FEAT['rdm']):
                     raise Err(400, 'Unknown role')
@@ -1084,7 +1183,27 @@ class H(SimpleHTTPRequestHandler):
             for k, lo, hi in (('rate_hz', 1, 44), ('break_us', 92, 1000), ('mab_us', 12, 1000), ('slots', 24, 512)):
                 if k in b:
                     t[k] = max(lo, min(hi, int(b[k])))
+            if 'role' in b or port_mode(n) != was_mode:
+                line_restart(n)         # the port restarts: it listens first again
             return {'status': 'ok'}
+        if p == '/api/tester/line':
+            # "check again": listen once more before sending
+            if not S['tester']:
+                raise Err(409, 'The node is not in DMX tester mode')
+            n = int(b.get('port', 0) or 0)
+            if not 1 <= n <= NP:
+                raise Err(400, 'Invalid port')
+            if not line_checked(n) or port_mode(n) == 0:
+                raise Err(409, "That port isn't sending right now")
+            line_set(n, 'listening')
+            return {'status': 'ok'}
+        if p == '/api/mock/console':
+            # mock only: another controller plugged into a port's line, or unplugged
+            n = int(b.get('port', 0) or 0)
+            if not 1 <= n <= NP:
+                raise Err(400, 'Invalid port')
+            (S['console'].add if b.get('on', True) else S['console'].discard)(n)
+            return {'status': 'ok', 'console': sorted(S['console'])}
         if p == '/api/tester/levels':
             if not S['tester']:
                 raise Err(409, 'The node is not in DMX tester mode')

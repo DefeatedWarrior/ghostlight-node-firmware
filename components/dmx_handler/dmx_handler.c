@@ -130,6 +130,15 @@ typedef struct {
     uint8_t *log_ring;
     uint32_t log_epoch;
 
+    /* Line check (dmx_handler_set_line_check). The state is the output
+     * task's (and start_port's before the task exists); RDM reads it. */
+    volatile bool line_check, line_watch;
+    volatile bool line_recheck;         /* "check again" asked */
+    volatile uint8_t line_state;        /* dmx_line_state_t */
+    volatile uint32_t line_since_ms;
+    volatile uint32_t line_heard_frames; /* another controller's frames, since the port started */
+    volatile uint32_t line_heard_ms;    /* ... the last one heard then (if any) */
+
     rdm_device_t *devices;          /* device_count long (data_mutex) */
     uint8_t dev_misses[DMX_MAX_DEVICES];    /* background passes that missed it */
     uint8_t device_count;
@@ -155,6 +164,8 @@ static struct {
     port_t ports[DMX_PORT_MAX];
     dmx_port_state_callback_t state_cb;
     void *state_ctx;
+    dmx_line_callback_t line_cb;
+    void *line_ctx;
 } s_dmx;
 
 /* Caller holds state_mutex */
@@ -317,6 +328,107 @@ static TickType_t period_ticks(const dmx_output_timing_t *t)
     return ticks ? ticks : 1;
 }
 
+// ---------------------------------------------------------------------------
+// Line check (dmx_handler_set_line_check), in the output task
+// ---------------------------------------------------------------------------
+
+static bool line_free(const port_t *p)
+{
+    return p->line_state == DMX_LINE_UNCHECKED || p->line_state == DMX_LINE_SENDING;
+}
+
+static void line_set(port_t *p, dmx_line_state_t st)
+{
+    const dmx_line_state_t was = (dmx_line_state_t)p->line_state;
+    if (was == st) return;
+    p->line_state = st;
+    p->line_since_ms = now_ms();
+    if (st == DMX_LINE_SENDING) {
+        ESP_LOGI(TAG, "Port %u: the line is free, sending", p->port_num);
+    } else if (st == DMX_LINE_BUSY) {
+        ESP_LOGW(TAG, "Port %u: another controller is sending on this line: not sending",
+                 p->port_num);
+        if (p->discovering) p->disc_abort = true;   /* ends within a request, keeps the list */
+    }
+    if ((st == DMX_LINE_BUSY) != (was == DMX_LINE_BUSY)) {
+        dmx_line_callback_t cb = s_dmx.line_cb;
+        if (cb) cb(p->port_num, st == DMX_LINE_BUSY, s_dmx.line_ctx);
+    }
+}
+
+/* Lets go of the line. With the bus held: no RDM request is half-way. */
+static void line_release(port_t *p)
+{
+    xSemaphoreTake(p->bus, portMAX_DELAY);
+    dmx_release_line(p->dmx_num, pdMS_TO_TICKS(50));
+    xSemaphoreGive(p->bus);
+}
+
+/* Level frames heard since *@p base (moved on); true if there were any */
+static bool line_heard(port_t *p, uint32_t *base)
+{
+    uint32_t f;
+    dmx_line_heard(p->dmx_num, &f, NULL);
+    if (f == *base) return false;
+    p->line_heard_frames += f - *base;
+    p->line_heard_ms = now_ms();
+    *base = f;
+    return true;
+}
+
+/* Listens, the line let go, for up to @p ms: true as soon as a level frame
+ * comes (another controller) */
+static bool line_listen(port_t *p, uint32_t ms)
+{
+    line_release(p);
+    uint32_t base;
+    dmx_line_heard(p->dmx_num, &base, NULL);
+    const uint32_t t0 = now_ms();
+    while (p->run && now_ms() - t0 < ms) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (line_heard(p, &base)) return true;
+    }
+    return false;
+}
+
+/* The line is busy: stay off it, counting the other controller's frames,
+ * until "check again", the check is turned off, or the port stops */
+static void line_wait_busy(port_t *p)
+{
+    uint32_t base;
+    dmx_line_heard(p->dmx_num, &base, NULL);
+    while (p->run && p->line_check && !p->line_recheck) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(100));
+        line_heard(p, &base);
+    }
+}
+
+/* While sending: lets go of the line for a moment and listens. True if
+ * another controller was heard. Holds the bus, so RDM waits meanwhile. */
+static bool line_peek(port_t *p)
+{
+    bool heard = false;
+    xSemaphoreTake(p->bus, portMAX_DELAY);
+    if (dmx_release_line(p->dmx_num, pdMS_TO_TICKS(50))) {
+        uint32_t base;
+        int64_t rx0, rx;
+        dmx_line_heard(p->dmx_num, &base, &rx0);
+        vTaskDelay(pdMS_TO_TICKS(DMX_LINE_WATCH_MS));
+        heard = line_heard(p, &base);
+        dmx_line_heard(p->dmx_num, NULL, &rx);
+        if (!heard && rx != rx0) {
+            /* something arrived, but no whole frame yet: a slower console
+             * (or noise): give it the time for one */
+            vTaskDelay(pdMS_TO_TICKS(DMX_LINE_CONFIRM_MS));
+            heard = line_heard(p, &base);
+        }
+    }
+    xSemaphoreGive(p->bus);
+    return heard;
+}
+
 static void output_task(void *arg)
 {
     port_t *p = (port_t *)arg;
@@ -331,6 +443,11 @@ static void output_task(void *arg)
     uint8_t prev[DMX_CHANNEL_COUNT];
     bool have_prev = false;
     TickType_t last_sent = xTaskGetTickCount();
+    /* line check: let go of the line while there is nothing to send */
+    bool released = false;
+    uint32_t idle_base = 0;             /* frames heard when it was let go */
+    uint32_t last_out_ms = now_ms();
+    uint32_t last_peek_ms = now_ms();
     xSemaphoreTake(p->trigger, 0);
     esp_task_wdt_add(NULL);
 
@@ -338,6 +455,33 @@ static void output_task(void *arg)
 
     while (p->run) {
         esp_task_wdt_reset();
+        if (p->line_check) {
+            if (p->line_state == DMX_LINE_BUSY && !p->line_recheck) {
+                line_wait_busy(p);          /* until "check again" */
+                continue;
+            }
+            if (p->line_state != DMX_LINE_SENDING || p->line_recheck) {
+                /* Listen first: at the start, after "check again", or once
+                 * the check was turned on */
+                p->line_recheck = false;
+                line_set(p, DMX_LINE_LISTENING);
+                ESP_LOGI(TAG, "Port %u: listening for another controller before sending",
+                         p->port_num);
+                if (line_listen(p, DMX_LINE_LISTEN_MS)) {
+                    line_set(p, DMX_LINE_BUSY);
+                    continue;
+                }
+                if (!p->run) break;
+                line_set(p, DMX_LINE_SENDING);
+                released = true;            /* until the first frame */
+                dmx_line_heard(p->dmx_num, &idle_base, NULL);
+                last_out_ms = last_peek_ms = now_ms();
+                xSemaphoreTake(p->trigger, 0);
+                next = xTaskGetTickCount();
+            }
+        } else if (p->line_state != DMX_LINE_UNCHECKED) {
+            line_set(p, DMX_LINE_UNCHECKED);
+        }
         if (p->timing_dirty) {
             p->timing_dirty = false;
             tm = effective_timing(p);
@@ -390,6 +534,34 @@ static void output_task(void *arg)
             last_sent = xTaskGetTickCount();
             memcpy(prev, &frame[1], DMX_CHANNEL_COUNT);
             have_prev = true;
+            released = false;
+            last_out_ms = now_ms();
+        }
+
+        if (p->line_check) {
+            const uint32_t t = now_ms();
+            bool busy = false;
+            if (!send) {
+                if (!released && t - last_out_ms >= DMX_LINE_IDLE_MS) {
+                    /* nothing to send for a while (a pass-through whose
+                     * input went quiet): don't hold the line */
+                    line_release(p);
+                    dmx_line_heard(p->dmx_num, &idle_base, NULL);
+                    released = true;
+                } else if (released) {
+                    busy = line_heard(p, &idle_base);
+                }
+            } else if (p->line_watch && t - last_peek_ms >= DMX_LINE_WATCH_EVERY_MS) {
+                last_peek_ms = t;
+                busy = line_peek(p);
+                /* the frames missed during the look aren't made up in a
+                 * burst: the next one goes out now, then the usual rate */
+                next = xTaskGetTickCount();
+            }
+            if (busy) {
+                line_set(p, DMX_LINE_BUSY);
+                continue;
+            }
         }
 
         if (sent) {
@@ -842,6 +1014,17 @@ esp_err_t dmx_handler_start_port(uint8_t port)
 
     xSemaphoreTake(p->out_done, 0);
     xSemaphoreTake(p->in_done, 0);
+    /* RDM waits for the line check from the start. A port that last ran
+     * with its line busy isn't any more (the bias follows). */
+    if (p->line_state == DMX_LINE_BUSY && s_dmx.line_cb) {
+        s_dmx.line_cb(p->port_num, false, s_dmx.line_ctx);
+    }
+    p->line_state = is_output_mode(p->mode) && p->line_check ? DMX_LINE_LISTENING
+                                                              : DMX_LINE_UNCHECKED;
+    p->line_since_ms = now_ms();
+    p->line_recheck = false;
+    p->line_heard_frames = 0;
+    p->line_heard_ms = 0;
     p->run = true;
     p->stats.signal_present = false;
     analysis_clear(p);
@@ -1175,7 +1358,18 @@ bool dmx_handler_rdm_available(uint8_t port)
  * port may have been reconfigured since the caller's first check. */
 static bool rdm_bus_ok(const port_t *p)
 {
-    return p->is_active && p->driver_installed && port_has_rdm(p);
+    return p->is_active && p->driver_installed && port_has_rdm(p) && line_free(p);
+}
+
+/* An RDM request on a port that has just started (or was asked to check its
+ * line again) waits for the line check: it decides within about a second.
+ * False if the line turned out busy. */
+static bool rdm_line_wait(const port_t *p)
+{
+    for (int i = 0; i < 100 && p->is_active && p->line_state == DMX_LINE_LISTENING; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return line_free(p);
 }
 
 /* Take the bus for an RDM request (the output task lets it in between frames) */
@@ -1593,7 +1787,7 @@ esp_err_t dmx_handler_rdm_discover_mode(uint8_t port, dmx_disc_mode_t mode)
 {
     port_t *p = get_port(port);
     if (!p) return ESP_ERR_INVALID_ARG;
-    if (!dmx_handler_rdm_available(port)) return ESP_ERR_INVALID_STATE;
+    if (!dmx_handler_rdm_available(port) || !rdm_line_wait(p)) return ESP_ERR_INVALID_STATE;
 
     xSemaphoreTake(s_dmx.state_mutex, portMAX_DELAY);
     /* Already running (callers can just wait), or the port was stopped or
@@ -1689,7 +1883,7 @@ esp_err_t dmx_handler_rdm_transaction(uint8_t port, const uint8_t *req, size_t r
     port_t *p = get_port(port);
     if (resp_len) *resp_len = 0;
     if (!p || !req || !resp || !resp_len) return ESP_ERR_INVALID_ARG;
-    if (!dmx_handler_rdm_available(port)) return ESP_ERR_INVALID_STATE;
+    if (!dmx_handler_rdm_available(port) || !rdm_line_wait(p)) return ESP_ERR_INVALID_STATE;
     if (req_len < 26 || req[0] != RDM_SC || req[1] != RDM_SUB_SC ||
         req[2] < 24 || req_len < (size_t)req[2] + 2) {
         return ESP_ERR_INVALID_ARG;
@@ -1777,7 +1971,7 @@ esp_err_t dmx_handler_rdm_get(uint8_t port, const rdm_uid_t uid, uint16_t pid,
 {
     port_t *p = get_port(port);
     if (!p || !response_data || !response_size) return ESP_ERR_INVALID_ARG;
-    if (!dmx_handler_rdm_available(port)) return ESP_ERR_INVALID_STATE;
+    if (!dmx_handler_rdm_available(port) || !rdm_line_wait(p)) return ESP_ERR_INVALID_STATE;
 
     if (*response_size == 0) return ESP_ERR_INVALID_SIZE;
     rdm_ack_t ack = ACK_INIT;
@@ -1806,7 +2000,7 @@ esp_err_t dmx_handler_rdm_set(uint8_t port, const rdm_uid_t uid, uint16_t pid,
 {
     port_t *p = get_port(port);
     if (!p || (!data && size)) return ESP_ERR_INVALID_ARG;
-    if (!dmx_handler_rdm_available(port)) return ESP_ERR_INVALID_STATE;
+    if (!dmx_handler_rdm_available(port) || !rdm_line_wait(p)) return ESP_ERR_INVALID_STATE;
 
     if (size > 231) return ESP_ERR_INVALID_SIZE;
     rdm_ack_t ack = ACK_INIT;
@@ -1836,7 +2030,7 @@ esp_err_t dmx_handler_rdm_set_address(uint8_t port, const rdm_uid_t uid, uint16_
 {
     port_t *p = get_port(port);
     if (!p || address < 1 || address > 512) return ESP_ERR_INVALID_ARG;
-    if (!dmx_handler_rdm_available(port)) return ESP_ERR_INVALID_STATE;
+    if (!dmx_handler_rdm_available(port) || !rdm_line_wait(p)) return ESP_ERR_INVALID_STATE;
 
     rdm_ack_t ack = ACK_INIT;
     uint32_t sent = p->stats.rdm_requests_sent;
@@ -1947,6 +2141,58 @@ esp_err_t dmx_handler_register_discovery_callback(uint8_t port,
     p->disc_ctx = user_data;
     p->disc_cb = callback;
     return ESP_OK;
+}
+
+esp_err_t dmx_handler_set_line_check(uint8_t port, bool check, bool watch)
+{
+    port_t *p = get_port(port);
+    if (!p) return ESP_ERR_INVALID_ARG;
+    if (check != p->line_check || watch != p->line_watch) {
+        ESP_LOGI(TAG, "Port %u: line check %s", port,
+                 !check ? "off" : watch ? "on, and while sending" : "on, before sending");
+    }
+    p->line_watch = watch;
+    p->line_check = check;
+    return ESP_OK;
+}
+
+esp_err_t dmx_handler_get_line_status(uint8_t port, dmx_line_status_t *out)
+{
+    port_t *p = get_port(port);
+    if (!p || !out) return ESP_ERR_INVALID_ARG;
+    const uint32_t t = now_ms();
+    const uint32_t heard = p->line_heard_frames;
+    *out = (dmx_line_status_t){
+        .state = p->is_active ? (dmx_line_state_t)p->line_state : DMX_LINE_UNCHECKED,
+        .check = p->line_check,
+        .watch = p->line_watch,
+        .for_ms = t - p->line_since_ms,
+        .heard_ago_ms = heard ? t - p->line_heard_ms : UINT32_MAX,
+        .heard_frames = heard,
+    };
+    return ESP_OK;
+}
+
+esp_err_t dmx_handler_line_recheck(uint8_t port)
+{
+    port_t *p = get_port(port);
+    if (!p) return ESP_ERR_INVALID_ARG;
+    if (!p->is_active || !is_output_mode(p->mode) || !p->line_check) return ESP_ERR_INVALID_STATE;
+    p->line_recheck = true;
+    return ESP_OK;
+}
+
+bool dmx_handler_line_free(uint8_t port)
+{
+    port_t *p = get_port(port);
+    return p && (!p->is_active || line_free(p));   /* a stopped port's state is stale */
+}
+
+void dmx_handler_register_line_callback(dmx_line_callback_t callback, void *user_data)
+{
+    s_dmx.line_cb = NULL;
+    s_dmx.line_ctx = user_data;
+    s_dmx.line_cb = callback;
 }
 
 void dmx_handler_register_state_callback(dmx_port_state_callback_t callback, void *user_data)

@@ -197,6 +197,61 @@ bool dmx_handler_packet_log_levels(uint8_t port);
 esp_err_t dmx_handler_read_packet_log(uint8_t port, uint32_t from_seq, void *dest, size_t size,
                                       size_t *len, dmx_tap_info_t *info, uint32_t *epoch);
 
+/**
+ * Line check of an output port (the DMX tester's sending jobs). A DMX line
+ * has one transmitter: a port that drives a line another controller already
+ * drives only garbles both, and RDM on it fails too.
+ *
+ * With the check on, the output task listens before its first frame
+ * (DMX_LINE_LISTEN_MS, with the transceiver in receive) and sends only if it
+ * heard no level frame. If it hears one the line is busy: the port stays off
+ * it (RDM requests are refused too) until dmx_handler_line_recheck(). With
+ * @p watch it also lets go of the line for DMX_LINE_WATCH_MS every
+ * DMX_LINE_WATCH_EVERY_MS while sending, to notice a controller that turns
+ * up later: legal DMX (fixtures hold their levels much longer), but one or
+ * two missed frames each time. And whenever it has had nothing to send for
+ * DMX_LINE_IDLE_MS (a pass-through whose input went quiet) it lets go of the
+ * line and listens.
+ *
+ * Only level frames (NULL start code) count: a responder never sends one.
+ * Live: a stopped port keeps the setting.
+ */
+typedef enum {
+    DMX_LINE_UNCHECKED = 0,  /* no check (or not an output): sends from the start */
+    DMX_LINE_LISTENING,      /* listening for another controller before sending */
+    DMX_LINE_SENDING,        /* the line was free: sending */
+    DMX_LINE_BUSY,           /* another controller sends on the line: not sending */
+} dmx_line_state_t;
+
+typedef struct {
+    dmx_line_state_t state;
+    bool check, watch;          /* the settings */
+    uint32_t for_ms;            /* in this state this long */
+    uint32_t heard_ago_ms;      /* another controller's last frame was this long ago (UINT32_MAX: never) */
+    uint32_t heard_frames;      /* its frames heard since the port started */
+} dmx_line_status_t;
+
+#define DMX_LINE_LISTEN_MS      1200   /* DMX repeats at least once a second */
+#define DMX_LINE_WATCH_EVERY_MS 2000
+#define DMX_LINE_WATCH_MS       60     /* a 44 Hz console sends two or three frames meanwhile */
+#define DMX_LINE_CONFIRM_MS     100    /* bytes heard but no whole frame yet: listen this much longer */
+#define DMX_LINE_IDLE_MS        100
+
+esp_err_t dmx_handler_set_line_check(uint8_t port, bool check, bool watch);
+esp_err_t dmx_handler_get_line_status(uint8_t port, dmx_line_status_t *out);
+/** After DMX_LINE_BUSY: listen again, and send if the line is free now */
+esp_err_t dmx_handler_line_recheck(uint8_t port);
+/** True while @p port may use its line: no check, or the check found it free */
+bool dmx_handler_line_free(uint8_t port);
+
+/**
+ * Called when an output port finds its line busy (another controller drives
+ * it, so the port works as a listener) and when that ends: the line bias
+ * follows (main/app_bias.c). From the port's output task.
+ */
+typedef void (*dmx_line_callback_t)(uint8_t port, bool busy, void *user_data);
+void dmx_handler_register_line_callback(dmx_line_callback_t callback, void *user_data);
+
 /** Slots of the last level frame an input port received (0 = none yet) */
 uint16_t dmx_handler_last_slot_count(uint8_t port);
 

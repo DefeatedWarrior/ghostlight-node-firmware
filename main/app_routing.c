@@ -329,7 +329,7 @@ static void feed_local_outputs(uint8_t in_port, const uint8_t *data)
 static void feed_thru(uint8_t in_port, const uint8_t *data)
 {
     for (int q = 1; q <= NPORTS; q++) {
-        if (g_app.thru_from[q - 1] != in_port || g_app.route[q - 1].mode != DMX_MODE_OUTPUT) continue;
+        if (g_app.thru_from[q - 1] != in_port || !app_mode_is_output(g_app.route[q - 1].mode)) continue;   /* RDM controller too */
         uint16_t slots = dmx_handler_last_slot_count(in_port);
         uint16_t want = slots < CONFIG_DMX_SLOTS_MIN ? CONFIG_DMX_SLOTS_MIN
                       : slots > CONFIG_DMX_SLOTS_MAX ? CONFIG_DMX_SLOTS_MAX : slots;

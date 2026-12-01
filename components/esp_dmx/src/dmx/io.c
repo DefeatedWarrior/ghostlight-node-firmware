@@ -71,6 +71,44 @@ size_t dmx_read_received(dmx_port_t dmx_num, void *destination, size_t size,
   return 0;
 }
 
+/* WIFIDMX: see driver.h */
+bool dmx_release_line(dmx_port_t dmx_num, TickType_t wait_ticks) {
+  DMX_CHECK(dmx_num < DMX_NUM_MAX, false, "dmx_num error");
+  DMX_CHECK(dmx_driver_is_installed(dmx_num), false, "driver is not installed");
+
+  dmx_driver_t *const driver = dmx_driver[dmx_num];
+  if (!xSemaphoreTakeRecursive(driver->mux, wait_ticks)) {
+    return false;
+  }
+  const bool sent = dmx_wait_sent(dmx_num, wait_ticks);
+  if (sent) {
+    // As dmx_receive() does: what arrives from here on starts at a break
+    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+    if (dmx_uart_get_rts(dmx_num) == 0) {
+      driver->dmx.progress = DMX_PROGRESS_STALE;
+      driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
+      dmx_uart_set_rts(dmx_num, 1);
+    }
+    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+  }
+  xSemaphoreGiveRecursive(driver->mux);
+  return sent;
+}
+
+/* WIFIDMX: see driver.h */
+void dmx_line_heard(dmx_port_t dmx_num, uint32_t *frames, int64_t *last_rx_us) {
+  if (frames != NULL) *frames = 0;
+  if (last_rx_us != NULL) *last_rx_us = 0;
+  if (dmx_num >= DMX_NUM_MAX || !dmx_driver_is_installed(dmx_num)) {
+    return;
+  }
+  dmx_driver_t *const driver = dmx_driver[dmx_num];
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+  if (frames != NULL) *frames = driver->dmx.rx_frame_seq;
+  if (last_rx_us != NULL) *last_rx_us = driver->dmx.line_rx_timestamp;
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+}
+
 size_t dmx_read(dmx_port_t dmx_num, void *destination, size_t size) {
   DMX_CHECK(dmx_num < DMX_NUM_MAX, 0, "dmx_num error");
   DMX_CHECK(destination, 0, "destination is null");
